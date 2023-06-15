@@ -223,6 +223,7 @@ typedef struct HLSContext {
     char *allowed_extensions;
     char *allowed_segment_extensions;
     int extension_picky;
+    char *hls_key_uri;
     int max_reload;
     int http_persistent;
     int http_multiple;
@@ -869,7 +870,11 @@ static int parse_playlist(HLSContext *c, const char *url,
                 ff_hex_to_data(iv, info.iv + 2);
                 has_iv = 1;
             }
-            av_strlcpy(key, info.uri, sizeof(key));
+            if (c->hls_key_uri) {
+                av_strlcpy(key, c->hls_key_uri, sizeof(key));
+            } else {
+                av_strlcpy(key, info.uri, sizeof(key));
+            }
         } else if (av_strstart(line, "#EXT-X-MEDIA:", &ptr)) {
             struct rendition_info info = {{0}};
             ff_parse_key_value(ptr, (ff_parse_key_val_cb) handle_rendition_args,
@@ -2645,6 +2650,8 @@ static const AVOption hls_options[] = {
         OFFSET(http_seekable), AV_OPT_TYPE_BOOL, { .i64 = -1}, -1, 1, FLAGS},
     {"seg_format_options", "Set options for segment demuxer",
         OFFSET(seg_format_opts), AV_OPT_TYPE_DICT, {.str = NULL}, 0, 0, FLAGS},
+    {"hls_key_uri", "Set options override the value of EXT-X-KEY",
+        OFFSET(hls_key_uri), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
     {NULL}
 };
 
