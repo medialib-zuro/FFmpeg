@@ -1444,6 +1444,10 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
     if (seg->init_section == pls->cur_init_section)
         return 0;
 
+    if (seg->init_section && pls->cur_init_section)
+        if (strcmp(seg->init_section->url, pls->cur_init_section->url) == 0)
+            return 0;
+
     pls->cur_init_section = NULL;
 
     if (!seg->init_section)
