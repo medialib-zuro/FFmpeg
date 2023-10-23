@@ -91,12 +91,18 @@ typedef struct SRTContext {
     SRT_TRANSTYPE transtype;
     int linger;
     int tsbpd;
+    int dump_stat;
+    int stat_int;
+    SRT_TRACEBSTATS perf;
+    int64_t timestamp;
 } SRTContext;
 
 #define D AV_OPT_FLAG_DECODING_PARAM
 #define E AV_OPT_FLAG_ENCODING_PARAM
 #define OFFSET(x) offsetof(SRTContext, x)
 static const AVOption libsrt_options[] = {
+    { "stat",           "dump srt stat",                                                        OFFSET(dump_stat),        AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, .flags = D|E },
+    { "stat_int",       "dump srt stat interval",                                               OFFSET(stat_int),         AV_OPT_TYPE_INT,  { .i64 = 1 }, -1, INT_MAX, .flags = D|E },
     { "timeout",        "Timeout of socket I/O operations (in microseconds)",                   OFFSET(rw_timeout),       AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, INT64_MAX, .flags = D|E },
     { "listen_timeout", "Connection awaiting timeout (in microseconds)" ,                       OFFSET(listen_timeout),   AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, INT64_MAX, .flags = D|E },
     { "send_buffer_size", "Socket send buffer size (in bytes)",                                 OFFSET(send_buffer_size), AV_OPT_TYPE_INT,      { .i64 = -1 }, -1, INT_MAX,   .flags = D|E },
@@ -678,10 +684,51 @@ err:
     return ret;
 }
 
+static void libsrt_stat(URLContext *h, int sender)
+{
+    SRTContext *s = h->priv_data;
+
+    srt_bstats(s->fd, &s->perf, 1);
+
+    if (sender) {
+        av_log(NULL, s->perf.pktSndDrop ? AV_LOG_WARNING : AV_LOG_VERBOSE, "sender: time=%ld(ms) sent=%ld loss=%d retry=%d drop=%d rate=%.2f(Mb/s) rtt=%.2f(ms) bw=%.2f(Mb/s) buf=%d\n",
+                s->perf.msTimeStamp,
+                s->perf.pktSent,
+                s->perf.pktSndLoss,
+                s->perf.pktRetrans,
+                s->perf.pktSndDrop,
+                s->perf.mbpsSendRate,
+                s->perf.msRTT,
+                s->perf.mbpsBandwidth,
+                s->perf.byteAvailSndBuf
+            );
+    } else {
+        av_log(NULL, s->perf.pktRcvDrop ? AV_LOG_WARNING : AV_LOG_INFO, "recver: time=%ld(ms) recv=%ld loss=%d drop=%d rate=%.2f(Mb/s) rtt=%.2f(ms) bw=%.2f(Mb/s) buf=%d\n",
+                s->perf.msTimeStamp,
+                s->perf.pktRecv,
+                s->perf.pktRcvLoss,
+                s->perf.pktRcvDrop,
+                s->perf.mbpsRecvRate,
+                s->perf.msRTT,
+                s->perf.mbpsBandwidth,
+                s->perf.byteAvailRcvBuf
+            );
+    }
+
+}
+
 static int libsrt_read(URLContext *h, uint8_t *buf, int size)
 {
     SRTContext *s = h->priv_data;
     int ret;
+
+    if (s->dump_stat && s->stat_int > 0) {
+        int64_t timestamp = av_gettime();
+        if (timestamp - s->timestamp > s->stat_int * 1000000) {
+            libsrt_stat(h, 0);
+            s->timestamp = timestamp;
+        }
+    }
 
     if (!(h->flags & AVIO_FLAG_NONBLOCK)) {
         ret = libsrt_network_wait_fd_timeout(h, s->eid, 0, h->rw_timeout, &h->interrupt_callback);
@@ -701,6 +748,14 @@ static int libsrt_write(URLContext *h, const uint8_t *buf, int size)
 {
     SRTContext *s = h->priv_data;
     int ret;
+
+    if (s->dump_stat && s->stat_int > 0) {
+        int64_t timestamp = av_gettime();
+        if (timestamp - s->timestamp > s->stat_int * 1000000) {
+            libsrt_stat(h, 1);
+            s->timestamp = timestamp;
+        }
+    }
 
     if (!(h->flags & AVIO_FLAG_NONBLOCK)) {
         ret = libsrt_network_wait_fd_timeout(h, s->eid, 1, h->rw_timeout, &h->interrupt_callback);
