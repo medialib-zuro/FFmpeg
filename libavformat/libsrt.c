@@ -384,6 +384,21 @@ static int libsrt_set_options_pre(URLContext *h, int fd)
     return 0;
 }
 
+static void dump_socket_options(URLContext *h, int fd, int sender)
+{
+    int value = 0;
+    int value_len = sizeof(int);
+
+    if (sender)
+    {
+        if (0 == libsrt_getsockopt(h, fd, SRTO_SNDBUF, "sndbuf", &value, &value_len))
+            av_log(h, AV_LOG_INFO, "sndbuf:%d\n", value);
+        if (0 == libsrt_getsockopt(h, fd, SRTO_LATENCY, "latency", &value, &value_len))
+            av_log(h, AV_LOG_INFO, "lantency:%d\n", value);
+        if (0 == libsrt_getsockopt(h, fd, SRTO_UDP_SNDBUF, "sndbuf", &value, &value_len))
+            av_log(h, AV_LOG_INFO, "udp_sndbuf:%d\n", value);
+    }
+}
 
 static int libsrt_setup(URLContext *h, const char *uri, int flags)
 {
@@ -505,6 +520,7 @@ static int libsrt_setup(URLContext *h, const char *uri, int flags)
             goto fail1;
         if (packet_size > 0)
             h->max_packet_size = packet_size;
+        dump_socket_options(h, fd, 1);
     }
 
     ret = eid = libsrt_epoll_create(h, fd, flags & AVIO_FLAG_WRITE);
