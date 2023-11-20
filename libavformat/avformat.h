@@ -1148,6 +1148,7 @@ typedef struct AVProgram {
     int pmt_pid;
     int pcr_pid;
     int pmt_version;
+    unsigned int pmt_crc;
 
     /*****************************************************************
      * All fields below this line are not part of the public API. They
@@ -1530,6 +1531,7 @@ typedef struct AVFormatContext {
  *   write it into the file
  */
 #define AVFMT_EVENT_FLAG_METADATA_UPDATED 0x0001
+#define AVFMT_EVENT_FLAG_STREAMINFO_UPDATED 0x0002
 
     /**
      * Maximum number of packets to read while waiting for the first timestamp.
@@ -1820,6 +1822,7 @@ typedef struct AVFormatContext {
      * @return 0 on success, a negative AVERROR code on failure
      */
     int (*io_close2)(struct AVFormatContext *s, AVIOContext *pb);
+
 } AVFormatContext;
 
 /**

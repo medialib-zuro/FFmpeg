@@ -356,7 +356,7 @@ static void add_pid_to_program(struct Program *p, unsigned int pid)
 }
 
 static void update_av_program_info(AVFormatContext *s, unsigned int programid,
-                                   unsigned int pid, int version)
+                                   unsigned int pid, int version, unsigned crc)
 {
     int i;
     for (i = 0; i < s->nb_programs; i++) {
@@ -364,9 +364,17 @@ static void update_av_program_info(AVFormatContext *s, unsigned int programid,
         if (program->id == programid) {
             int old_pcr_pid = program->pcr_pid,
                 old_version = program->pmt_version;
+            unsigned int old_crc = program->pmt_crc;
             program->pcr_pid = pid;
             program->pmt_version = version;
+            program->pmt_crc = crc;
 
+            if (old_crc && old_crc != crc) {
+                s->event_flags |= AVFMT_EVENT_FLAG_STREAMINFO_UPDATED;
+                av_log(s, AV_LOG_INFO,
+                       "detected PMT change (program=%d, version=%d/%d, pcr_pid=0x%x/0x%x, crc=%u/%u)\n",
+                       programid, old_version, version, old_pcr_pid, pid, old_crc, crc);
+            }
             if (old_version != -1 && old_version != version) {
                 av_log(s, AV_LOG_VERBOSE,
                        "detected PMT change (program=%d, version=%d/%d, pcr_pid=0x%x/0x%x)\n",
@@ -2378,7 +2386,7 @@ static void pmt_cb(MpegTSFilter *filter, const uint8_t *section, int section_len
         return;
     pcr_pid &= 0x1fff;
     add_pid_to_program(prg, pcr_pid);
-    update_av_program_info(ts->stream, h->id, pcr_pid, h->version);
+    update_av_program_info(ts->stream, h->id, pcr_pid, h->version, tssf->crc);
 
     av_log(ts->stream, AV_LOG_TRACE, "pcr_pid=0x%x\n", pcr_pid);
 

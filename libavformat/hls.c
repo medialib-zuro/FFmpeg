@@ -1448,6 +1448,7 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
         if (strcmp(seg->init_section->url, pls->cur_init_section->url) == 0)
             return 0;
 
+
     pls->cur_init_section = NULL;
 
     if (!seg->init_section)
@@ -2386,6 +2387,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                 AVRational tb;
                 struct segment *seg = NULL;
                 ret = av_read_frame(pls->ctx, pls->pkt);
+                if (pls->ctx->event_flags & AVFMT_EVENT_FLAG_STREAMINFO_UPDATED)
+                    s->event_flags |= AVFMT_EVENT_FLAG_STREAMINFO_UPDATED;
                 if (ret < 0) {
                     if (!avio_feof(&pls->pb.pub) && ret != AVERROR_EOF)
                         return ret;
