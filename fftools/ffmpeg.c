@@ -1508,6 +1508,7 @@ static void print_final_stats(int64_t total_size)
     }
 }
 
+static int64_t last_frame_number = 0;
 static void print_report(int is_last_report, int64_t timer_start, int64_t cur_time)
 {
     AVBPrint buf, buf_script;
@@ -1526,11 +1527,21 @@ static void print_report(int is_last_report, int64_t timer_start, int64_t cur_ti
     const char *hours_sign;
     int ret;
     float t;
+    int cur_frame_num = 0, force_report = 0;
 
     if (!print_stats && !is_last_report && !progress_avio)
         return;
 
-    if (!is_last_report) {
+    for (i = 0; i < nb_output_streams; i++) {
+        ost = output_streams[i];
+        if (ost->enc_ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+            cur_frame_num = ost->frame_number;
+        }
+    }
+    if (cur_frame_num && cur_frame_num != last_frame_number)
+        force_report = 1;
+
+    if (!is_last_report && !force_report) {
         if (last_time == -1) {
             last_time = cur_time;
         }
@@ -1567,6 +1578,7 @@ static void print_report(int is_last_report, int64_t timer_start, int64_t cur_ti
         if (!vid && enc->codec_type == AVMEDIA_TYPE_VIDEO) {
             float fps;
             int64_t frame_number = ost->frame_number;
+            last_frame_number = frame_number;
 
             fps = t > 1 ? frame_number / t : 0;
             av_bprintf(&buf, "frame=%5"PRId64" fps=%3.*f q=%3.1f ",

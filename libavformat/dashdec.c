@@ -1406,17 +1406,30 @@ static int64_t calc_cur_seg_no(AVFormatContext *s, struct representation *pls)
             else
                 num += pls->first_seq_no;
         } else if (pls->fragment_duration){
+            uint64_t current_time_in_sec = get_current_time_in_sec();
             av_log(s, AV_LOG_TRACE, "in fragment_duration mode fragment_timescale = %"PRId64", presentation_timeoffset = %"PRId64"\n", pls->fragment_timescale, pls->presentation_timeoffset);
             if (pls->presentation_timeoffset) {
-                num = pls->first_seq_no + (((get_current_time_in_sec() - c->availability_start_time) * pls->fragment_timescale)-pls->presentation_timeoffset) / pls->fragment_duration - c->min_buffer_time;
+                num = pls->first_seq_no + (((current_time_in_sec - c->availability_start_time) * pls->fragment_timescale)-pls->presentation_timeoffset) / pls->fragment_duration - c->min_buffer_time;
+                av_log(s, AV_LOG_INFO, "cur presentation_timeoffset sequence:%ld = %lu + (((%lu - %lu) * %ld) - %ld) / %ld - %lu\n",
+                        num, pls->first_seq_no, current_time_in_sec, c->availability_start_time, pls->fragment_timescale,
+                        pls->presentation_timeoffset, pls->fragment_duration, c->min_buffer_time);
             } else if (c->publish_time > 0 && !c->availability_start_time) {
                 if (c->min_buffer_time) {
                     num = pls->first_seq_no + (((c->publish_time + pls->fragment_duration) - c->suggested_presentation_delay) * pls->fragment_timescale) / pls->fragment_duration - c->min_buffer_time;
+                    av_log(s, AV_LOG_INFO, "cur publish_time/min_buffer_time sequence:%ld = %lu + (((%lu + %ld) - %lu) * %ld) / %ld - %lu\n",
+                            num, pls->first_seq_no, c->publish_time, pls->fragment_duration, c->suggested_presentation_delay,
+                            pls->fragment_timescale, pls->fragment_duration, c->min_buffer_time);
                 } else {
                     num = pls->first_seq_no + (((c->publish_time - c->time_shift_buffer_depth + pls->fragment_duration) - c->suggested_presentation_delay) * pls->fragment_timescale) / pls->fragment_duration;
+                    av_log(s, AV_LOG_INFO, "cur publish_time sequence:%ld = %lu + (((%lu - %lu + %ld) - %lu) * %ld) / %ld\n",
+                            num, pls->first_seq_no, c->publish_time, c->time_shift_buffer_depth, pls->fragment_duration,
+                            c->suggested_presentation_delay, pls->fragment_timescale, pls->fragment_duration);
                 }
             } else {
-                num = pls->first_seq_no + (((get_current_time_in_sec() - c->availability_start_time) - c->suggested_presentation_delay) * pls->fragment_timescale) / pls->fragment_duration;
+                num = pls->first_seq_no + (((current_time_in_sec - c->availability_start_time) - c->suggested_presentation_delay) * pls->fragment_timescale) / pls->fragment_duration;
+                av_log(s, AV_LOG_INFO, "cur availability_start_time sequence:%ld = %lu + (((%lu - %lu) - %lu) * %ld) / %ld\n",
+                        num, pls->first_seq_no, current_time_in_sec, c->availability_start_time, c->suggested_presentation_delay,
+                        pls->fragment_timescale, pls->fragment_duration);
             }
         }
     } else {
@@ -1431,8 +1444,10 @@ static int64_t calc_min_seg_no(AVFormatContext *s, struct representation *pls)
     int64_t num = 0;
 
     if (c->is_live && pls->fragment_duration) {
+        uint64_t current_time_in_sec = get_current_time_in_sec();
         av_log(s, AV_LOG_TRACE, "in live mode\n");
-        num = pls->first_seq_no + (((get_current_time_in_sec() - c->availability_start_time) - c->time_shift_buffer_depth) * pls->fragment_timescale) / pls->fragment_duration;
+        num = pls->first_seq_no + (((current_time_in_sec - c->availability_start_time) - c->time_shift_buffer_depth) * pls->fragment_timescale) / pls->fragment_duration;
+        av_log(s, AV_LOG_INFO, "min sequence:%ld = %lu + ((%lu - %lu - %ld) * %ld) / %ld\n", num, pls->first_seq_no, current_time_in_sec, c->availability_start_time, c->time_shift_buffer_depth, pls->fragment_timescale, pls->fragment_duration);
     } else {
         num = pls->first_seq_no;
     }
@@ -1810,7 +1825,10 @@ restart:
                 goto end;
             }
             av_log(v->parent, AV_LOG_WARNING, "Failed to open fragment of playlist\n");
+            av_usleep(100*1000);
             v->cur_seq_no++;
+            if (v->cur_seq_no > v->last_seq_no)
+                v->cur_seq_no = v->last_seq_no;
             goto restart;
         }
     }
