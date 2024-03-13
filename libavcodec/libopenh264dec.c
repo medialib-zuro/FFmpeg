@@ -48,6 +48,23 @@ static av_cold int svc_decode_close(AVCodecContext *avctx)
     return 0;
 }
 
+static void svc_decode_flush(AVCodecContext *avctx)
+{
+    SVCContext *s = avctx->priv_data;
+    DECODING_STATE dState;
+    SBufferInfo decoded;
+    unsigned char* data[3];
+
+    do {
+        memset (&decoded, 0, sizeof (decoded));
+        memset (data, 0, sizeof (data));
+        dState = (*s->decoder)->FlushFrame(s->decoder, data, &decoded);
+        if (dState) {
+            break;
+        }
+    } while (decoded.iBufferStatus == 1);
+}
+
 static av_cold int svc_decode_init(AVCodecContext *avctx)
 {
     SVCContext *s = avctx->priv_data;
@@ -164,6 +181,7 @@ const FFCodec ff_libopenh264_decoder = {
     .priv_data_size = sizeof(SVCContext),
     .init           = svc_decode_init,
     FF_CODEC_DECODE_CB(svc_decode_frame),
+    .flush           = svc_decode_flush,
     .close          = svc_decode_close,
     .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_DR1,
     .caps_internal  = FF_CODEC_CAP_SETS_PKT_DTS | FF_CODEC_CAP_INIT_THREADSAFE |

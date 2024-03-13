@@ -118,6 +118,7 @@ typedef struct MpegTSWrite {
     int64_t pat_period_us;
     int64_t sdt_period_us;
     int64_t nit_period_us;
+    int64_t offset_timestamp;
     int64_t last_pat_ts;
     int64_t last_sdt_ts;
     int64_t last_nit_ts;
@@ -1872,6 +1873,12 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
         if (dts != AV_NOPTS_VALUE)
             dts += delay;
     }
+    if (ts->offset_timestamp != 0) {
+        if (pts != AV_NOPTS_VALUE)
+            pts += ts->offset_timestamp;
+        if (dts != AV_NOPTS_VALUE)
+            dts += ts->offset_timestamp;
+    }
 
     if (!ts_st->first_timestamp_checked && (pts == AV_NOPTS_VALUE || dts == AV_NOPTS_VALUE)) {
         av_log(s, AV_LOG_ERROR, "first pts and dts value must be set\n");
@@ -2300,6 +2307,8 @@ static const AVOption options[] = {
       OFFSET(sdt_period_us), AV_OPT_TYPE_DURATION, { .i64 = SDT_RETRANS_TIME * 1000LL }, 0, INT64_MAX, ENC },
     { "nit_period", "NIT retransmission time limit in seconds",
       OFFSET(nit_period_us), AV_OPT_TYPE_DURATION, { .i64 = NIT_RETRANS_TIME * 1000LL }, 0, INT64_MAX, ENC },
+    { "offset_timestamp", "Offset the output dts/pts",
+      OFFSET(offset_timestamp), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, ENC },
     { NULL },
 };
 
