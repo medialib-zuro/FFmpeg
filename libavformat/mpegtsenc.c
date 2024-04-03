@@ -381,6 +381,9 @@ static int get_dvb_stream_type(AVFormatContext *s, AVStream *st)
     case AV_CODEC_ID_VC1:
         stream_type = STREAM_TYPE_VIDEO_VC1;
         break;
+    case AV_CODEC_ID_MP1:
+        stream_type = STREAM_TYPE_AUDIO_MPEG1;
+        break;
     case AV_CODEC_ID_MP2:
     case AV_CODEC_ID_MP3:
         if (   st->codecpar->sample_rate > 0
