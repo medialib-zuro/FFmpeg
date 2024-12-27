@@ -230,6 +230,7 @@ typedef struct HLSContext {
     int http_seekable;
     AVIOContext *playlist_pb;
     HLSCryptoContext  crypto_ctx;
+    int master_playlist_parsed;
 } HLSContext;
 
 static void free_segment_dynarray(struct segment **segments, int n_segments)
@@ -879,6 +880,10 @@ static int parse_playlist(HLSContext *c, const char *url,
             struct rendition_info info = {{0}};
             ff_parse_key_value(ptr, (ff_parse_key_val_cb) handle_rendition_args,
                                &info);
+            if (c->master_playlist_parsed) {
+                av_log(c->ctx, AV_LOG_WARNING, "master playlist parsed, Skip ('%s')\n", line);
+                continue;
+            }
             new_rendition(c, &info, url);
         } else if (av_strstart(line, "#EXT-X-TARGETDURATION:", &ptr)) {
             int64_t t;
@@ -994,6 +999,11 @@ static int parse_playlist(HLSContext *c, const char *url,
             continue;
         } else if (line[0]) {
             if (is_variant) {
+                if (c->master_playlist_parsed) {
+                    is_variant = 0;
+                    av_log(c->ctx, AV_LOG_WARNING, "master playlist parsed, Skip variant ('%s')\n", line);
+                    continue;
+                }
                 if (!new_variant(c, &variant_info, line, url)) {
                     ret = AVERROR(ENOMEM);
                     goto fail;
@@ -2013,6 +2023,7 @@ static int hls_read_header(AVFormatContext *s)
     c->first_packet = 1;
     c->first_timestamp = AV_NOPTS_VALUE;
     c->cur_timestamp = AV_NOPTS_VALUE;
+    c->master_playlist_parsed = 0;
 
     if ((ret = ffio_copy_url_options(s->pb, &c->avio_opts)) < 0)
         return ret;
@@ -2029,6 +2040,9 @@ static int hls_read_header(AVFormatContext *s)
         av_log(s, AV_LOG_WARNING, "Empty playlist\n");
         return AVERROR_EOF;
     }
+    /* current Master Playlist update is not supported */
+    c->master_playlist_parsed = 1;
+
     /* If the playlist only contained playlists (Master Playlist),
      * parse each individual playlist. */
     if (c->n_playlists > 1 || c->playlists[0]->n_segments == 0) {

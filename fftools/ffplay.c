@@ -49,6 +49,7 @@
 #include "libavutil/opt.h"
 #include "libavcodec/avfft.h"
 #include "libswresample/swresample.h"
+#include "libavformat/brtdemux.h"
 
 #if CONFIG_AVFILTER
 # include "libavfilter/avfilter.h"
@@ -69,6 +70,7 @@ const int program_birth_year = 2003;
 #define MIN_FRAMES 25
 #define EXTERNAL_CLOCK_MIN_FRAMES 2
 #define EXTERNAL_CLOCK_MAX_FRAMES 10
+#define NORMAL_PLAYBACK_RATE 100
 
 /* Minimum SDL audio buffer size, in samples. */
 #define SDL_AUDIO_MIN_BUFFER_SIZE 512
@@ -121,6 +123,11 @@ typedef struct PacketQueue {
     int nb_packets;
     int size;
     int64_t duration;
+    int64_t latency_read;
+    int64_t latency_start_decode;
+    int64_t latency_start_decode_min;
+    int64_t latency_start_decode_avg;
+    int64_t latency_start_decode_cnt;
     int abort_request;
     int serial;
     SDL_mutex *mutex;
@@ -197,6 +204,9 @@ typedef struct Decoder {
     AVRational start_pts_tb;
     int64_t next_pts;
     AVRational next_pts_tb;
+    int64_t keyframe_pts;
+    int64_t keyframe_timestamp;
+    int64_t latency;
     SDL_Thread *decoder_tid;
 } Decoder;
 
@@ -212,6 +222,8 @@ typedef struct VideoState {
     int seek_flags;
     int64_t seek_pos;
     int64_t seek_rel;
+    int playback_rate; // NORMAL_PLAYBACK_RATE
+    int last_playback_rate;
     int read_pause_return;
     AVFormatContext *ic;
     int realtime;
@@ -441,6 +453,13 @@ static int packet_queue_put(PacketQueue *q, AVPacket *pkt)
     AVPacket *pkt1;
     int ret;
 
+    if (pkt->opaque)
+    {
+        BrtTimeInfo *info = (BrtTimeInfo *)pkt->opaque;
+        int64_t now_ms = av_gettime() / 1000;
+        q->latency_read = now_ms - info->timestamp + info->timegap;
+    }
+
     pkt1 = av_packet_alloc();
     if (!pkt1) {
         av_packet_unref(pkt);
@@ -558,6 +577,23 @@ static int packet_queue_get(PacketQueue *q, AVPacket *pkt, int block, int *seria
         }
     }
     SDL_UnlockMutex(q->mutex);
+
+    if (ret >= 0 && pkt->opaque)
+    {
+        BrtTimeInfo *info = (BrtTimeInfo *)pkt->opaque;
+        int64_t now_ms = av_gettime() / 1000;
+        q->latency_start_decode = now_ms - info->timestamp + info->timegap;
+        q->latency_start_decode_cnt++;
+        q->latency_start_decode_avg = (0 == q->latency_start_decode_avg)
+                                          ? q->latency_start_decode
+                                          : ((q->latency_start_decode_avg * q->latency_start_decode_cnt + q->latency_start_decode) /
+                                             (q->latency_start_decode_cnt + 1));
+        q->latency_start_decode_min = (0 == q->latency_start_decode_min)
+                                          ? q->latency_start_decode
+                                          : FFMIN(q->latency_start_decode_min, q->latency_start_decode);
+        if (q->latency_start_decode_cnt > 30)
+            q->latency_start_decode_cnt--;
+    }
     return ret;
 }
 
@@ -591,6 +627,9 @@ static int decoder_decode_frame(Decoder *d, AVFrame *frame, AVSubtitle *sub) {
                                 frame->pts = frame->best_effort_timestamp;
                             } else if (!decoder_reorder_pts) {
                                 frame->pts = frame->pkt_dts;
+                            }
+                            if (frame->pts == d->keyframe_pts) {
+                                d->latency = (av_gettime() / 1000) - d->keyframe_timestamp;
                             }
                         }
                         break;
@@ -653,6 +692,13 @@ static int decoder_decode_frame(Decoder *d, AVFrame *frame, AVSubtitle *sub) {
             }
             av_packet_unref(d->pkt);
         } else {
+            if (AVMEDIA_TYPE_VIDEO == d->avctx->codec_type && (d->pkt->flags & AV_PKT_FLAG_KEY)) {
+                BrtTimeInfo *info = NULL;
+                d->keyframe_pts = d->pkt->pts;
+                if (d->pkt->opaque)
+                    info = (BrtTimeInfo *)d->pkt->opaque;
+                d->keyframe_timestamp = info ? (info->timestamp - info->timegap) : (av_gettime() / 1000);
+            }
             if (avcodec_send_packet(d->avctx, d->pkt) == AVERROR(EAGAIN)) {
                 av_log(d->avctx, AV_LOG_ERROR, "Receive_frame and send_packet both returned EAGAIN, which is an API violation.\n");
                 d->packet_pending = 1;
@@ -1533,6 +1579,8 @@ static double compute_target_delay(double delay, VideoState *is)
             else if (diff >= sync_threshold)
                 delay = 2 * delay;
         }
+    } else {
+        delay = delay * NORMAL_PLAYBACK_RATE / is->playback_rate;
     }
 
     av_log(NULL, AV_LOG_TRACE, "video: delay=%0.3f A-V=%f\n",
@@ -1681,7 +1729,9 @@ display:
         AVBPrint buf;
         static int64_t last_time;
         int64_t cur_time;
-        int aqsize, vqsize, sqsize;
+        int aqsize = 0, vqsize = 0, sqsize = 0;
+        int aqn = 0, vqn = 0;
+        int64_t latency_read = 0, latency_start_decode = 0, latency_start_decode_min = 0, latency_start_decode_avg = 0;
         double av_diff;
 
         cur_time = av_gettime_relative();
@@ -1689,10 +1739,22 @@ display:
             aqsize = 0;
             vqsize = 0;
             sqsize = 0;
-            if (is->audio_st)
+            if (is->audio_st) {
                 aqsize = is->audioq.size;
-            if (is->video_st)
+                aqn = is->audioq.nb_packets;
+                latency_read = is->audioq.latency_read;
+                latency_start_decode = is->audioq.latency_start_decode;
+                latency_start_decode_min = is->audioq.latency_start_decode_min;
+                latency_start_decode_avg = is->audioq.latency_start_decode_avg;
+            }
+            if (is->video_st) {
                 vqsize = is->videoq.size;
+                vqn = is->videoq.nb_packets;
+                latency_read = is->videoq.latency_read;
+                latency_start_decode = is->videoq.latency_start_decode;
+                latency_start_decode_min = is->videoq.latency_start_decode_min;
+                latency_start_decode_avg = is->videoq.latency_start_decode_avg;
+            }
             if (is->subtitle_st)
                 sqsize = is->subtitleq.size;
             av_diff = 0;
@@ -1705,12 +1767,19 @@ display:
 
             av_bprint_init(&buf, 0, AV_BPRINT_SIZE_AUTOMATIC);
             av_bprintf(&buf,
-                      "%7.2f %s:%7.3f fd=%4d aq=%5dKB vq=%5dKB sq=%5dB f=%"PRId64"/%"PRId64"   \r",
+                      "%7.2f %s:%7.3f fd=%4d d=%5ld/%5ld/%5ld/%5ld/%5ldMS aq=%4d/%5dKB vq=%4d/%5dKB sq=%5dB f=%"PRId64"/%"PRId64"   \r",
                       get_master_clock(is),
                       (is->audio_st && is->video_st) ? "A-V" : (is->video_st ? "M-V" : (is->audio_st ? "M-A" : "   ")),
                       av_diff,
                       is->frame_drops_early + is->frame_drops_late,
+                      latency_read,
+                      latency_start_decode_min,
+                      latency_start_decode,
+                      latency_start_decode_avg,
+                      is->viddec.latency,
+                      aqn,
                       aqsize / 1024,
+                      vqn,
                       vqsize / 1024,
                       sqsize,
                       is->video_st ? is->viddec.avctx->pts_correction_num_faulty_dts : 0,
@@ -1946,7 +2015,7 @@ static int configure_audio_filters(VideoState *is, const char *afilters, int for
 {
     static const enum AVSampleFormat sample_fmts[] = { AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_NONE };
     int sample_rates[2] = { 0, -1 };
-    AVFilterContext *filt_asrc = NULL, *filt_asink = NULL;
+    AVFilterContext *filt_asrc = NULL, *previous_filt = NULL, *filt_asink = NULL;
     char aresample_swr_opts[512] = "";
     const AVDictionaryEntry *e = NULL;
     AVBPrint bp;
@@ -1979,6 +2048,28 @@ static int configure_audio_filters(VideoState *is, const char *afilters, int for
     if (ret < 0)
         goto end;
 
+    previous_filt = filt_asrc;
+    if (is->playback_rate != NORMAL_PLAYBACK_RATE && get_master_sync_type(is) == AV_SYNC_AUDIO_MASTER)
+    #if 1
+    {
+        AVFilterContext *atempo;
+        double atempo_value = (is->playback_rate * 1.0) / NORMAL_PLAYBACK_RATE;
+        char atempo_param[10];
+        snprintf(atempo_param, 10, "%.1f", atempo_value);
+        ret = avfilter_graph_create_filter(&atempo, avfilter_get_by_name("atempo"), "atempo", atempo_param, NULL, is->agraph);
+        if (ret < 0)
+            goto end;
+        ret = avfilter_link(previous_filt, 0, atempo, 0);
+        if (ret < 0)
+            goto end;
+        previous_filt = atempo;
+        // TODO pts adjust
+    // }
+    // #else
+    // {
+        is->audio_tgt.freq = is->audio_filter_src.freq * NORMAL_PLAYBACK_RATE / is->playback_rate;
+    }
+    #endif
 
     ret = avfilter_graph_create_filter(&filt_asink,
                                        avfilter_get_by_name("abuffersink"), "ffplay_abuffersink",
@@ -2004,7 +2095,7 @@ static int configure_audio_filters(VideoState *is, const char *afilters, int for
     }
 
 
-    if ((ret = configure_filtergraph(is->agraph, afilters, filt_asrc, filt_asink)) < 0)
+    if ((ret = configure_filtergraph(is->agraph, afilters, previous_filt, filt_asink)) < 0)
         goto end;
 
     is->in_audio_filter  = filt_asrc;
@@ -2050,14 +2141,19 @@ static int audio_thread(void *arg)
                     is->audio_filter_src.freq           != frame->sample_rate ||
                     is->auddec.pkt_serial               != last_serial;
 
+                if (is->last_playback_rate != is->playback_rate)
+                {
+                    reconfigure = 1;
+                }
+
                 if (reconfigure) {
                     char buf1[1024], buf2[1024];
                     av_channel_layout_describe(&is->audio_filter_src.ch_layout, buf1, sizeof(buf1));
                     av_channel_layout_describe(&frame->ch_layout, buf2, sizeof(buf2));
                     av_log(NULL, AV_LOG_DEBUG,
-                           "Audio frame changed from rate:%d ch:%d fmt:%s layout:%s serial:%d to rate:%d ch:%d fmt:%s layout:%s serial:%d\n",
-                           is->audio_filter_src.freq, is->audio_filter_src.ch_layout.nb_channels, av_get_sample_fmt_name(is->audio_filter_src.fmt), buf1, last_serial,
-                           frame->sample_rate, frame->ch_layout.nb_channels, av_get_sample_fmt_name(frame->format), buf2, is->auddec.pkt_serial);
+                           "Audio frame changed from rate:%d ch:%d fmt:%s layout:%s rate:%d serial:%d to rate:%d ch:%d fmt:%s layout:%s rate:%d serial:%d\n",
+                           is->audio_filter_src.freq, is->audio_filter_src.ch_layout.nb_channels, av_get_sample_fmt_name(is->audio_filter_src.fmt), buf1, is->last_playback_rate, last_serial,
+                           frame->sample_rate, frame->ch_layout.nb_channels, av_get_sample_fmt_name(frame->format), buf2, is->playback_rate, is->auddec.pkt_serial);
 
                     is->audio_filter_src.fmt            = frame->format;
                     ret = av_channel_layout_copy(&is->audio_filter_src.ch_layout, &frame->ch_layout);
@@ -2065,11 +2161,13 @@ static int audio_thread(void *arg)
                         goto the_end;
                     is->audio_filter_src.freq           = frame->sample_rate;
                     last_serial                         = is->auddec.pkt_serial;
+                    is->last_playback_rate              = is->playback_rate;
 
                     if ((ret = configure_audio_filters(is, afilters, 1)) < 0)
                         goto the_end;
                 }
 
+            // av_log(NULL, AV_LOG_WARNING, "add pts:%ld\n", frame->pts);
             if ((ret = av_buffersrc_add_frame(is->in_audio_filter, frame)) < 0)
                 goto the_end;
 
@@ -2080,6 +2178,7 @@ static int audio_thread(void *arg)
                     goto the_end;
 
                 af->pts = (frame->pts == AV_NOPTS_VALUE) ? NAN : frame->pts * av_q2d(tb);
+                // av_log(NULL, AV_LOG_WARNING, "get pts:%ld/%.1f timebase:%d/%d\n", frame->pts, af->pts, tb.den, tb.num);
                 af->pos = frame->pkt_pos;
                 af->serial = is->auddec.pkt_serial;
                 af->duration = av_q2d((AVRational){frame->nb_samples, frame->sample_rate});
@@ -3075,6 +3174,7 @@ static VideoState *stream_open(const char *filename,
     is = av_mallocz(sizeof(VideoState));
     if (!is)
         return NULL;
+    is->playback_rate = NORMAL_PLAYBACK_RATE;
     is->last_video_stream = is->video_stream = -1;
     is->last_audio_stream = is->audio_stream = -1;
     is->last_subtitle_stream = is->subtitle_stream = -1;
@@ -3289,6 +3389,14 @@ static void event_loop(VideoState *cur_stream)
             case SDLK_f:
                 toggle_full_screen(cur_stream);
                 cur_stream->force_refresh = 1;
+                break;
+            case SDLK_LEFTBRACKET:
+                cur_stream->playback_rate -= 10;
+                av_log(NULL, AV_LOG_WARNING, "playback rate:%d \n", cur_stream->playback_rate);
+                break;
+            case SDLK_RIGHTBRACKET:
+                cur_stream->playback_rate += 10;
+                av_log(NULL, AV_LOG_WARNING, "playback rate:%d \n", cur_stream->playback_rate);
                 break;
             case SDLK_p:
             case SDLK_SPACE:
