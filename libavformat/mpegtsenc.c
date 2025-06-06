@@ -381,6 +381,9 @@ static int get_dvb_stream_type(AVFormatContext *s, AVStream *st)
     case AV_CODEC_ID_VC1:
         stream_type = STREAM_TYPE_VIDEO_VC1;
         break;
+    case AV_CODEC_ID_AV1:
+        stream_type = STREAM_TYPE_VIDEO_AV1;
+        break;
     case AV_CODEC_ID_MP1:
         stream_type = STREAM_TYPE_AUDIO_MPEG1;
         break;
@@ -461,6 +464,9 @@ static int get_m2ts_stream_type(AVFormatContext *s, AVStream *st)
         break;
     case AV_CODEC_ID_VC1:
         stream_type = STREAM_TYPE_VIDEO_VC1;
+        break;
+    case AV_CODEC_ID_AV1:
+        stream_type = STREAM_TYPE_VIDEO_AV1;
         break;
     case AV_CODEC_ID_HEVC:
         stream_type = STREAM_TYPE_VIDEO_HEVC;

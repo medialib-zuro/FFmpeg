@@ -833,6 +833,7 @@ static const StreamType ISO_types[] = {
     { 0xd2, AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AVS2       },
     { 0xd4, AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AVS3       },
     { 0xea, AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_VC1        },
+    { 0xf0, AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AV1        },
     { 0 },
 };
 
