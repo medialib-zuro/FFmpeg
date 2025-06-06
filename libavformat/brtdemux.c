@@ -34,6 +34,7 @@ typedef struct BrtTrackContext
     int inited;
     int evfd;
     int epfd;
+    int got_first_keyframe;
 
     int init_flags;
     uint8_t *key;
@@ -119,7 +120,9 @@ static int brt_recv_init(void *opaque, int64_t blockid, int tracks, int index, c
         av_log(brt->ctx, AV_LOG_ERROR, "tracks:%d index:%d failed epoll add\n", tracks, index);
         goto error;
     }
-    av_log(brt->ctx, AV_LOG_INFO, "blockid:%ld tracks:%d index:%d flags:%d add epoll:%d fd:%d\n", blockid, tracks, index, flags, track->epfd, track->evfd);
+    av_log(brt->ctx, AV_LOG_INFO,
+           "[%ld] blockid:%ld tracks:%d index:%d flags:%d add epoll:%d fd:%d\n",
+           av_gettime() / 1000, blockid, tracks, index, flags, track->epfd, track->evfd);
 
     track->index = index;
     track->brt = brt;
@@ -182,6 +185,12 @@ static int brt_recv_data(void *opaque, int64_t blockid, int index, const uint8_t
 
     av_log(brt->ctx, AV_LOG_VERBOSE, "tracks:%d index:%d blockid:%lu flags:%d data:%p size:%d\n", brt->n_tracks, index, blockid, flags, data, size);
     track = brt->tracks[index];
+
+    if (!track->got_first_keyframe && flags & DATA_FLAGS_SPLITPOINT) {
+        track->got_first_keyframe = 1;
+        av_log(brt->ctx, AV_LOG_INFO, "[%ld] blockid:%ld index:%d flags:%d got first split point\n",
+               av_gettime() / 1000, blockid, index, flags);
+    }
 
     {
         BrtPacket pkt;
