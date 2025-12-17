@@ -2040,8 +2040,6 @@ static int hls_read_header(AVFormatContext *s)
         av_log(s, AV_LOG_WARNING, "Empty playlist\n");
         return AVERROR_EOF;
     }
-    /* current Master Playlist update is not supported */
-    c->master_playlist_parsed = 1;
 
     /* If the playlist only contained playlists (Master Playlist),
      * parse each individual playlist. */
@@ -2297,6 +2295,8 @@ static int hls_read_header(AVFormatContext *s)
     }
 
     update_noheader_flag(s);
+    /* current Master Playlist update is not supported */
+    c->master_playlist_parsed = 1;
 
     return 0;
 }

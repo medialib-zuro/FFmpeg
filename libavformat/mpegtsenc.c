@@ -1865,6 +1865,7 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
     uint8_t *side_data = NULL;
     int stream_id = -1;
 
+    // av_log(s, AV_LOG_INFO, "mpegts_write_packet_internal: pts: %lld, dts: %lld, size: %d \n", pts, dts, size);
     side_data = av_packet_get_side_data(pkt,
                                         AV_PKT_DATA_MPEGTS_STREAM_ID,
                                         &side_data_size);

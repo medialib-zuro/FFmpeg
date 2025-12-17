@@ -381,6 +381,35 @@ static int set_stream_info_from_input_stream(AVStream *st, AVStream *ist)
 }
 
 #define MAX_URL_SIZE 4096
+
+static int brt_read_close(AVFormatContext *s)
+{
+    BrtContext *brt = s->priv_data;
+    for (int i = 0; i < brt->n_tracks; i++)
+    {
+        BrtTrackContext *track = brt->tracks[i];
+        if (!track)
+            continue;
+        track->err = 1;
+        if (0 != track->read_thread)
+            pthread_join(track->read_thread, NULL);
+        av_freep(&track->key);
+        if (track->ctx)
+        {
+            avformat_free_context(track->ctx);
+            track->ctx = NULL;
+        }
+    }
+    brt->n_tracks = 0;
+    pthread_mutex_destroy(&brt->lock);
+    av_freep(&brt->decrypt_key);
+    av_freep(&brt->uri);
+    av_fifo_freep(&brt->avpktlist);
+
+    remove_brt_connect(brt->connectid);
+    return 0;
+}
+
 static int brt_read_header(AVFormatContext *s)
 {
     BrtContext *brt = s->priv_data;
@@ -391,6 +420,7 @@ static int brt_read_header(AVFormatContext *s)
     int port = -1;
     int64_t start_time, now_time;
 
+    pthread_mutex_init(&brt->lock, NULL);
     brt->uri = av_strdup(s->url);
     if (!brt->uri)
         return AVERROR(ENOMEM);
@@ -401,7 +431,8 @@ static int brt_read_header(AVFormatContext *s)
     if (port < 0)
     {
         av_log(s, AV_LOG_ERROR, "%s invalid port\n", brt->uri);
-        return AVERROR(EINVAL);
+        ret = AVERROR(EINVAL);
+        goto finished;
     }
 
     brt->ctx = s;
@@ -413,15 +444,16 @@ static int brt_read_header(AVFormatContext *s)
     if (!brt->avpktlist)
     {
         av_log(s, AV_LOG_ERROR, "%s failed alloc avpacket list\n", brt->uri);
-        return AVERROR(ENOMEM);
+        ret = AVERROR(ENOMEM);
+        goto finished;
     }
-    pthread_mutex_init(&brt->lock, NULL);
 
     brt->connectid = add_brt_connect(path, host, port, "payloadtype=6", &brt->media_cb);
     if (brt->connectid == UINT64_MAX)
     {
         av_log(s, AV_LOG_ERROR, "%s failed connect\n", brt->uri);
-        return AVERROR(EINVAL);
+        ret = AVERROR(EINVAL);
+        goto finished;
     }
 
     start_time = av_gettime_relative();
@@ -459,6 +491,10 @@ static int brt_read_header(AVFormatContext *s)
         }
     }
 
+finished:
+    if (ret < 0)
+        brt_read_close(s);
+
     return ret;
 }
 
@@ -490,13 +526,6 @@ static int brt_read_packet(AVFormatContext *s, AVPacket *pkt)
         break;
     }
 
-    return 0;
-}
-
-static int brt_read_close(AVFormatContext *s)
-{
-    BrtContext *brt = s->priv_data;
-    remove_brt_connect(brt->connectid);
     return 0;
 }
 
