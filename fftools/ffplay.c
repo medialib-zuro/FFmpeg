@@ -315,6 +315,18 @@ typedef struct VideoState {
 
     int last_video_stream, last_audio_stream, last_subtitle_stream;
 
+    // 首屏时间相关
+    int64_t wait_first_frame_start_time;   // 首屏起始等待时间
+
+    // 卡顿检测相关
+    int64_t stall_start_time;      // 卡顿开始时间
+    int64_t total_stall_time;      // 累计卡顿时间
+    int     stall_count;           // 卡顿次数
+    int is_stalling;               // 是否正在卡顿
+    int64_t last_frame_pts;        // 上一帧的PTS
+    int64_t frame_interval;        // 正常帧间隔(us)
+    int64_t max_stall_threshold;   // 卡顿阈值(us)
+
     SDL_cond *continue_read_thread;
 } VideoState;
 
@@ -404,6 +416,8 @@ static const struct TextureFormatEntry {
     { AV_PIX_FMT_UYVY422,        SDL_PIXELFORMAT_UYVY },
     { AV_PIX_FMT_NONE,           SDL_PIXELFORMAT_UNKNOWN },
 };
+
+static VideoState *global_vs = NULL;
 
 #if CONFIG_AVFILTER
 static int opt_add_vfilter(void *optctx, const char *opt, const char *arg)
@@ -1353,7 +1367,8 @@ static void do_exit(VideoState *is)
 
 static void sigterm_handler(int sig)
 {
-    exit(123);
+    // exit(123);
+    do_exit(global_vs);
 }
 
 static void set_default_window_size(int width, int height, AVRational sar)
@@ -1404,6 +1419,16 @@ static void video_display(VideoState *is)
     else if (is->video_st)
         video_image_display(is);
     SDL_RenderPresent(renderer);
+
+    /* === 新增：首帧上屏耗时打印 === */
+    if (0 != is->wait_first_frame_start_time && is->video_st) {
+        int64_t now = av_gettime_relative();
+        double cost_ms = (now - is->wait_first_frame_start_time) / 1000.0;
+        av_log(NULL, AV_LOG_INFO,
+               "First frame displayed, cost %.2f ms (%.2f s) \n",
+               cost_ms, cost_ms / 1000.0);
+        is->wait_first_frame_start_time = 0;
+    }
 }
 
 static double get_clock(Clock *c)
@@ -1721,8 +1746,28 @@ retry:
         }
 display:
         /* display picture */
-        if (!display_disable && is->force_refresh && is->show_mode == SHOW_MODE_VIDEO && is->pictq.rindex_shown)
+        if (!display_disable && is->force_refresh && is->show_mode == SHOW_MODE_VIDEO && is->pictq.rindex_shown) {
+            int64_t now = av_gettime_relative();
+            if (is->last_frame_pts != AV_NOPTS_VALUE && is->frame_interval > 0) {
+                int64_t gap = now - is->last_frame_pts;
+                if (gap > is->frame_interval + is->max_stall_threshold) {
+                    if (!is->is_stalling) {
+                        is->is_stalling = 1;
+                        is->stall_start_time = now;
+                        is->stall_count++;
+                    }
+                } else {
+                    if (is->is_stalling) {
+                        int64_t stall_time = now - is->stall_start_time;
+                        is->total_stall_time += stall_time;
+                        is->is_stalling = 0;
+                        av_log(NULL, AV_LOG_WARNING, "freeze count %d: %ld ms \n", is->stall_count, stall_time / 1000);
+                    }
+                }
+            }
+            is->last_frame_pts = now;
             video_display(is);
+        }
     }
     is->force_refresh = 0;
     if (show_status) {
@@ -1767,7 +1812,7 @@ display:
 
             av_bprint_init(&buf, 0, AV_BPRINT_SIZE_AUTOMATIC);
             av_bprintf(&buf,
-                      "%7.2f %s:%7.3f fd=%4d d=%5ld/%5ld/%5ld/%5ld/%5ldMS aq=%4d/%5dKB vq=%4d/%5dKB sq=%5dB f=%"PRId64"/%"PRId64"   \r",
+                      "%7.2f %s:%7.3f fd=%4d d=%5ld/%5ld/%5ld/%5ld/%5ldMS aq=%4d/%5dKB vq=%4d/%5dKB sq=%5dB stall=%d/%0.3fs f=%"PRId64"/%"PRId64"   \r",
                       get_master_clock(is),
                       (is->audio_st && is->video_st) ? "A-V" : (is->video_st ? "M-V" : (is->audio_st ? "M-A" : "   ")),
                       av_diff,
@@ -1782,6 +1827,8 @@ display:
                       vqn,
                       vqsize / 1024,
                       sqsize,
+                      is->stall_count,
+                      is->total_stall_time / 1000000.0,
                       is->video_st ? is->viddec.avctx->pts_correction_num_faulty_dts : 0,
                       is->video_st ? is->viddec.avctx->pts_correction_num_faulty_pts : 0);
 
@@ -2782,6 +2829,15 @@ static int stream_component_open(VideoState *is, int stream_index)
         is->video_stream = stream_index;
         is->video_st = ic->streams[stream_index];
 
+        {
+            AVRational frame_rate = av_guess_frame_rate(ic, is->video_st, NULL);
+            if (frame_rate.num && frame_rate.den)
+                is->frame_interval = (int64_t)(1000000.0 * frame_rate.den / frame_rate.num);
+            else
+                is->frame_interval = 40000;
+            is->max_stall_threshold = is->frame_interval * 3;
+        }
+
         if ((ret = decoder_init(&is->viddec, avctx, &is->videoq, is->continue_read_thread)) < 0)
             goto fail;
         if ((ret = decoder_start(&is->viddec, video_thread, "video_decoder", is)) < 0)
@@ -3178,12 +3234,21 @@ static VideoState *stream_open(const char *filename,
     is->last_video_stream = is->video_stream = -1;
     is->last_audio_stream = is->audio_stream = -1;
     is->last_subtitle_stream = is->subtitle_stream = -1;
+    is->wait_first_frame_start_time = av_gettime_relative();   // 起点：stream_open 调用时刻
     is->filename = av_strdup(filename);
     if (!is->filename)
         goto fail;
     is->iformat = iformat;
     is->ytop    = 0;
     is->xleft   = 0;
+
+    is->stall_start_time    = 0;
+    is->total_stall_time    = 0;
+    is->stall_count         = 0;
+    is->is_stalling         = 0;
+    is->last_frame_pts      = AV_NOPTS_VALUE;
+    is->frame_interval      = 0;
+    is->max_stall_threshold = 100000;
 
     /* start video display */
     if (frame_queue_init(&is->pictq, &is->videoq, VIDEO_PICTURE_QUEUE_SIZE, 1) < 0)
@@ -3769,7 +3834,6 @@ void show_help_default(const char *opt, const char *arg)
 int main(int argc, char **argv)
 {
     int flags;
-    VideoState *is;
 
     init_dynload();
 
@@ -3855,13 +3919,13 @@ int main(int argc, char **argv)
         }
     }
 
-    is = stream_open(input_filename, file_iformat);
-    if (!is) {
+    global_vs = stream_open(input_filename, file_iformat);
+    if (!global_vs) {
         av_log(NULL, AV_LOG_FATAL, "Failed to initialize VideoState!\n");
         do_exit(NULL);
     }
 
-    event_loop(is);
+    event_loop(global_vs);
 
     /* never returns */
 

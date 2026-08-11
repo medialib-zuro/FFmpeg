@@ -2822,7 +2822,7 @@ static int handle_packet(MpegTSContext *ts, const uint8_t *packet, int64_t pos)
 
     tss->last_cc = cc;
     if (!cc_ok) {
-        av_log(ts->stream, AV_LOG_DEBUG,
+        av_log(ts->stream, AV_LOG_VERBOSE,
                "Continuity check failed for pid %d expected %d got %d\n",
                pid, expected_cc, cc);
         if (tss->type == MPEGTS_PES) {
@@ -2968,6 +2968,7 @@ static int read_packet(AVFormatContext *s, uint8_t *buf, int raw_packet_size,
         if ((*data)[0] != 0x47) {
             /* find a new packet start */
 
+            av_log(NULL, AV_LOG_WARNING, "read packet mpegts resync \n");
             if (mpegts_resync(s, raw_packet_size, *data) < 0)
                 return AVERROR(EAGAIN);
             else
@@ -3337,6 +3338,7 @@ static av_unused int64_t mpegts_get_pcr(AVFormatContext *s, int stream_index,
         if (avio_read(s->pb, buf, TS_PACKET_SIZE) != TS_PACKET_SIZE)
             return AV_NOPTS_VALUE;
         if (buf[0] != 0x47) {
+            av_log(NULL, AV_LOG_WARNING, "get pcr mpegts resync \n");
             if (mpegts_resync(s, TS_PACKET_SIZE, buf) < 0)
                 return AV_NOPTS_VALUE;
             pos = avio_tell(s->pb);

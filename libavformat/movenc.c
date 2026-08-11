@@ -3733,12 +3733,41 @@ static int mov_write_trex_tag(AVIOContext *pb, MOVTrack *track)
     return 0;
 }
 
+static int mov_write_mehd_tag(AVIOContext *pb, MOVMuxContext *mov)
+{
+    int64_t pos = avio_tell(pb);
+    /*
+     * 关键：先写 0，记录偏移
+     * 假设我们用 version=1（64位），避免后期时长溢出需要升级 version
+     * 如果你确定时长不会超过 32 位，也可以用 version=0
+     */
+    int version = 1;  // 或者根据预期时长动态选择，但回溯更新时不能变 version
+
+    avio_wb32(pb, 0);  // size，稍后 update_size
+    ffio_wfourcc(pb, "mehd");
+    avio_w8(pb, version);
+    avio_wb24(pb, 0);  // flags
+
+    // 记录 duration 字段的偏移
+    mov->mehd_duration_offset = avio_tell(pb);
+    mov->mehd_version = version;
+
+    if (version == 1) {
+        avio_wb64(pb, 0);  // 先写 0，占位
+    } else {
+        avio_wb32(pb, 0);  // 先写 0，占位
+    }
+
+    return update_size(pb, pos);
+}
+
 static int mov_write_mvex_tag(AVIOContext *pb, MOVMuxContext *mov)
 {
     int64_t pos = avio_tell(pb);
     int i;
     avio_wb32(pb, 0x0); /* size */
     ffio_wfourcc(pb, "mvex");
+    mov_write_mehd_tag(pb, mov);
     for (i = 0; i < mov->nb_streams; i++)
         mov_write_trex_tag(pb, &mov->tracks[i]);
     return update_size(pb, pos);
@@ -7598,6 +7627,24 @@ static int mov_write_trailer(AVFormatContext *s)
             res = mov_write_mfra_tag(pb, mov);
             if (res < 0)
                 return res;
+        }
+
+        if (mov->mehd_duration_offset > 0) {
+            int64_t duration = 0;
+            for (i = 0; i < mov->nb_streams; i++) {
+                MOVTrack *track = &mov->tracks[i];
+                if (track->nb_frag_info > 0) {
+                    duration = FFMAX(duration, track->frag_info[track->nb_frag_info - 1].time / track->timescale * mov->movie_timescale);
+                }
+            }
+            if (duration > 0) {
+                // 跳转到 mehd 的 duration 字段位置
+                avio_seek(pb, mov->mehd_duration_offset, SEEK_SET);
+                avio_wb64(pb, duration);
+                // seek 回末尾
+                avio_seek(pb, 0, SEEK_END);
+            }
+
         }
     }
 

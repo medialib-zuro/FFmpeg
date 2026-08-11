@@ -246,6 +246,9 @@ typedef struct MOVMuxContext {
     int empty_hdlr_name;
     int movie_timescale;
 
+    int64_t mehd_duration_offset;   // mehd 中 duration 字段的文件偏移
+    int     mehd_version;           // 记录当初写 mehd 时用的 version（0 或 1）
+
     int64_t avif_extent_pos[2];  // index 0 is YUV and 1 is Alpha.
     int avif_extent_length[2];   // index 0 is YUV and 1 is Alpha.
     int is_animated_avif;

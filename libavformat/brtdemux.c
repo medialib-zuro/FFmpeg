@@ -5,6 +5,7 @@
 #include "libavutil/avstring.h"
 #include "libavutil/fifo.h"
 #include "libavutil/log.h"
+#include "libavutil/md5.h"
 #include "libavutil/opt.h"
 #include "libavutil/time.h"
 
@@ -46,6 +47,8 @@ typedef struct BrtTrackContext
     BrtContext *brt;
     pthread_t read_thread;
     pthread_mutex_t lock;
+
+    struct AVMD5 *md5;
 } BrtTrackContext;
 
 struct BrtContext
@@ -58,6 +61,7 @@ struct BrtContext
     char *uri;
 
     char *decrypt_key;
+    char *logfile;
 
     int n_target_tracks;
     int n_tracks;
@@ -76,6 +80,18 @@ static int brt_probe(const AVProbeData *p)
         return AVPROBE_SCORE_MAX;
     return 0;
 }
+
+#define STREAM_FLAGS_NONE 0
+#define STREAM_FLAGS_NOVIDEO (1 << 0)
+#define STREAM_FLAGS_MULTIVIDEO (1 << 1)
+#define STREAM_FLAGS_GOOSEDRM (1 << 2)
+#define STREAM_FLAGS_MULTIDRM (1 << 3)
+#define STREAM_FLAGS_NOFEC (1 << 4)
+
+#define MB_FLAGS_NONE 0
+#define MB_FLAGS_INIT (1 << 0)
+#define MB_FLAGS_KEYFRAME (1 << 1)
+#define MB_FLAGS_SPLITPOINT (1 << 2)
 
 static int brt_recv_init(void *opaque, int64_t blockid, int tracks, int index, const uint8_t *data, int32_t size, int flags)
 {
@@ -112,6 +128,7 @@ static int brt_recv_init(void *opaque, int64_t blockid, int tracks, int index, c
         av_log(brt->ctx, AV_LOG_ERROR, "tracks:%d index:%d failed create epollfd\n", tracks, index);
         goto error;
     }
+    track->md5 = av_md5_alloc();
 
     event.events = EPOLLIN;
     event.data.fd = track->evfd;
@@ -120,7 +137,7 @@ static int brt_recv_init(void *opaque, int64_t blockid, int tracks, int index, c
         av_log(brt->ctx, AV_LOG_ERROR, "tracks:%d index:%d failed epoll add\n", tracks, index);
         goto error;
     }
-    av_log(brt->ctx, AV_LOG_INFO,
+    av_log(brt->ctx, AV_LOG_VERBOSE,
            "[%ld] blockid:%ld tracks:%d index:%d flags:%d add epoll:%d fd:%d\n",
            av_gettime() / 1000, blockid, tracks, index, flags, track->epfd, track->evfd);
 
@@ -183,12 +200,26 @@ static int brt_recv_data(void *opaque, int64_t blockid, int index, const uint8_t
         goto error;
     }
 
-    av_log(brt->ctx, AV_LOG_VERBOSE, "tracks:%d index:%d blockid:%lu flags:%d data:%p size:%d\n", brt->n_tracks, index, blockid, flags, data, size);
+    av_log(brt->ctx, AV_LOG_VERBOSE, "tracks:%d index:%d blockid:%lu flags:%d data:%p size:%d \n", brt->n_tracks, index, blockid, flags, data, size);
     track = brt->tracks[index];
 
-    if (!track->got_first_keyframe && flags & DATA_FLAGS_SPLITPOINT) {
+    /* if (track->md5)
+    {
+        char response[33];
+        uint8_t checksum[16];
+        response[32] = '\0';
+
+        av_md5_init(track->md5);
+        av_md5_sum(checksum, data, size);
+
+        ff_data_to_hex(response, checksum, 16, 1);
+
+        av_log(brt->ctx, AV_LOG_WARNING, "index:%d blockid:%lu md5:%s \n", index, blockid, response);
+    }*/
+
+    if (!track->got_first_keyframe && flags & MB_FLAGS_KEYFRAME) {
         track->got_first_keyframe = 1;
-        av_log(brt->ctx, AV_LOG_INFO, "[%ld] blockid:%ld index:%d flags:%d got first split point\n",
+        av_log(brt->ctx, AV_LOG_INFO, "[%ld] blockid:%ld index:%d flags:%d got first key frame \n",
                av_gettime() / 1000, blockid, index, flags);
     }
 
@@ -297,7 +328,7 @@ static void *track_read_thread(void *opaque)
     }
     track->ctx->pb = avio_ctx;
 
-    if (track->init_flags & INIT_FLAGS_MULTIDRM && track->key && track->key_len > 0)
+    if (track->init_flags & STREAM_FLAGS_MULTIDRM && track->key && track->key_len > 0)
     {
         char key[33];
         ff_data_to_hex(key, track->key, track->key_len, 0);
@@ -362,8 +393,16 @@ static int set_stream_info_from_input_stream(AVStream *st, AVStream *ist)
 
     avpriv_set_pts_info(st, ist->pts_wrap_bits, ist->time_base.num, ist->time_base.den);
 
+    st->start_time = ist->start_time;
+    st->time_base = ist->time_base;
+    st->pts_wrap_bits = ist->pts_wrap_bits;
+    st->r_frame_rate = ist->r_frame_rate;
+    st->avg_frame_rate = ist->avg_frame_rate;
+
     // copy disposition
     st->disposition = ist->disposition;
+
+    av_dict_copy(&st->metadata, ist->metadata, 0);
 
     // copy side data
     for (int i = 0; i < ist->nb_side_data; i++)
@@ -435,6 +474,7 @@ static int brt_read_header(AVFormatContext *s)
         goto finished;
     }
 
+    start_time = av_gettime_relative();
     brt->ctx = s;
     brt->timeout = 30 * 1000000; // us
     brt->media_cb.init_callback = brt_recv_init;
@@ -448,7 +488,8 @@ static int brt_read_header(AVFormatContext *s)
         goto finished;
     }
 
-    brt->connectid = add_brt_connect(path, host, port, "payloadtype=6", &brt->media_cb);
+    set_brt_log_file(brt->logfile);
+    brt->connectid = add_brt_connect(path, host, port, "payloadtype=6", (int)start_time, &brt->media_cb);
     if (brt->connectid == UINT64_MAX)
     {
         av_log(s, AV_LOG_ERROR, "%s failed connect\n", brt->uri);
@@ -456,7 +497,6 @@ static int brt_read_header(AVFormatContext *s)
         goto finished;
     }
 
-    start_time = av_gettime_relative();
     while (1)
     {
         int n_inited = 0;
@@ -534,6 +574,7 @@ static int brt_read_packet(AVFormatContext *s, AVPacket *pkt)
 static const AVOption options[] = {
     {"timeout", "Set connect/read timeout", OFFSET(timeout), AV_OPT_TYPE_INT, {.i64 = 30}, 0, INT_MAX, DEC},
     {"key", "Set multidrm decrypt key", OFFSET(decrypt_key), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, DEC},
+    {"logfile", "Set brt log file", OFFSET(logfile), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, DEC},
     {NULL},
 };
 

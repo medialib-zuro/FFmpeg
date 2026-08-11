@@ -2417,7 +2417,7 @@ static int add_coded_side_data(AVStream *st, AVCodecContext *avctx)
     return 0;
 }
 
-int avformat_find_stream_info(AVFormatContext *ic, AVDictionary **options)
+static int avformat_find_stream_info_internal(AVFormatContext *ic, AVDictionary **options)
 {
     FFFormatContext *const si = ffformatcontext(ic);
     int count = 0, ret = 0, err;
@@ -2595,7 +2595,7 @@ int avformat_find_stream_info(AVFormatContext *ic, AVDictionary **options)
         /* We did not get all the codec info, but we read too much data. */
         if (read_size >= probesize) {
             ret = count;
-            av_log(ic, AV_LOG_DEBUG,
+            av_log(ic, AV_LOG_INFO,
                    "Probe buffer size limit of %"PRId64" bytes reached\n", probesize);
             for (unsigned i = 0; i < ic->nb_streams; i++) {
                 AVStream *const st  = ic->streams[i];
@@ -2708,7 +2708,7 @@ int avformat_find_stream_info(AVFormatContext *ic, AVDictionary **options)
             else                                                     limit = max_stream_analyze_duration;
 
             if (t >= limit) {
-                av_log(ic, AV_LOG_VERBOSE, "max_analyze_duration %"PRId64" reached at %"PRId64" microseconds st:%d\n",
+                av_log(ic, AV_LOG_INFO, "max_analyze_duration %"PRId64" reached at %"PRId64" microseconds st:%d\n",
                        limit,
                        t, pkt->stream_index);
                 if (ic->flags & AVFMT_FLAG_NOBUFFER)
@@ -2983,4 +2983,12 @@ find_stream_info_err:
 unref_then_goto_end:
     av_packet_unref(pkt1);
     goto find_stream_info_err;
+}
+
+int avformat_find_stream_info(AVFormatContext *ic, AVDictionary **options)
+{
+    int64_t start_time = av_gettime();
+    int ret = avformat_find_stream_info_internal(ic, options);
+    av_log(ic, AV_LOG_INFO, "avformat_find_stream_info cost: %"PRId64" ms \n", (av_gettime() - start_time)/1000);
+    return ret;
 }

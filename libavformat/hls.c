@@ -1931,6 +1931,7 @@ static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
     // copy disposition
     st->disposition = ist->disposition;
 
+    av_dict_copy(&st->metadata, ist->metadata, 0);
     // copy side data
     for (int i = 0; i < ist->nb_side_data; i++) {
         const AVPacketSideData *sd_src = &ist->side_data[i];
@@ -2390,7 +2391,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
 
     recheck_discard_flags(s, c->first_packet);
     c->first_packet = 0;
-    av_log(NULL, AV_LOG_VERBOSE, "enter hls read packet \n");
+    // av_log(NULL, AV_LOG_VERBOSE, "enter hls read packet \n");
 
     for (i = 0; i < c->n_playlists; i++) {
         struct playlist *pls = c->playlists[i];
@@ -2409,7 +2410,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                         return ret;
                     break;
                 } else {
-                    av_log(NULL, AV_LOG_VERBOSE, "  read %d:%d dts:%ld \n", i, pls->pkt->stream_index, pls->pkt->dts);
+                    // av_log(NULL, AV_LOG_VERBOSE, "  read %d:%d dts:%ld \n", i, pls->pkt->stream_index, pls->pkt->dts);
                     /* stream_index check prevents matching picture attachments etc. */
                     if (pls->is_id3_timestamped && pls->pkt->stream_index == 0) {
                         /* audio elementary streams are id3 timestamped */
@@ -2468,7 +2469,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                     (mindts != AV_NOPTS_VALUE && compare_ts_with_wrapdetect(dts, pls, mindts, minpls) < 0))
                     minplaylist = i;
             }
-            av_log(NULL, AV_LOG_VERBOSE, "decide %d:%d dts:%ld min %d:%d dts:%ld\n", i, pls->pkt->stream_index, pls->pkt->dts, minplaylist, c->playlists[minplaylist]->pkt->stream_index, c->playlists[minplaylist]->pkt->dts);
+            // av_log(NULL, AV_LOG_VERBOSE, "decide %d:%d dts:%ld min %d:%d dts:%ld\n", i, pls->pkt->stream_index, pls->pkt->dts, minplaylist, c->playlists[minplaylist]->pkt->stream_index, c->playlists[minplaylist]->pkt->dts);
         }
     }
 
@@ -2478,7 +2479,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
         AVStream *ist;
         AVStream *st;
 
-        av_log(NULL, AV_LOG_VERBOSE, "choose %d:%d dts:%ld \n", minplaylist, pls->pkt->stream_index, pls->pkt->dts);
+        // av_log(NULL, AV_LOG_VERBOSE, "choose %d:%d dts:%ld \n", minplaylist, pls->pkt->stream_index, pls->pkt->dts);
         ret = update_streams_from_subdemuxer(s, pls);
         if (ret < 0) {
             av_packet_unref(pls->pkt);

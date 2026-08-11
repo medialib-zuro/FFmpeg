@@ -102,7 +102,7 @@ typedef struct SRTContext {
 #define OFFSET(x) offsetof(SRTContext, x)
 static const AVOption libsrt_options[] = {
     { "stat",           "dump srt stat",                                                        OFFSET(dump_stat),        AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, .flags = D|E },
-    { "stat_int",       "dump srt stat interval",                                               OFFSET(stat_int),         AV_OPT_TYPE_INT,  { .i64 = 1 }, -1, INT_MAX, .flags = D|E },
+    { "stat_int",       "dump srt stat interval",                                               OFFSET(stat_int),         AV_OPT_TYPE_INT,  { .i64 = 10 }, -1, INT_MAX, .flags = D|E },
     { "timeout",        "Timeout of socket I/O operations (in microseconds)",                   OFFSET(rw_timeout),       AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, INT64_MAX, .flags = D|E },
     { "listen_timeout", "Connection awaiting timeout (in microseconds)" ,                       OFFSET(listen_timeout),   AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, INT64_MAX, .flags = D|E },
     { "send_buffer_size", "Socket send buffer size (in bytes)",                                 OFFSET(send_buffer_size), AV_OPT_TYPE_INT,      { .i64 = -1 }, -1, INT_MAX,   .flags = D|E },
@@ -707,7 +707,7 @@ static void libsrt_stat(URLContext *h, int sender)
     srt_bstats(s->fd, &s->perf, 1);
 
     if (sender) {
-        av_log(NULL, s->perf.pktSndDrop ? AV_LOG_WARNING : AV_LOG_VERBOSE, "sender: time=%ld(ms) sent=%ld loss=%d retry=%d drop=%d rate=%.2f(Mb/s) rtt=%.2f(ms) bw=%.2f(Mb/s) buf=%d\n",
+        av_log(NULL, s->perf.pktSndDrop ? AV_LOG_WARNING : AV_LOG_VERBOSE, "SrtPublish: time=%ld(ms) sent=%ld loss=%d retry=%d drop=%d rate=%.2f(Mb/s) rtt=%.2f(ms) bw=%.2f(Mb/s) buf=%d \n",
                 s->perf.msTimeStamp,
                 s->perf.pktSent,
                 s->perf.pktSndLoss,
@@ -719,7 +719,7 @@ static void libsrt_stat(URLContext *h, int sender)
                 s->perf.byteAvailSndBuf
             );
     } else {
-        av_log(NULL, s->perf.pktRcvDrop ? AV_LOG_WARNING : AV_LOG_INFO, "recver: time=%ld(ms) recv=%ld loss=%d drop=%d rate=%.2f(Mb/s) rtt=%.2f(ms) bw=%.2f(Mb/s) buf=%d\n",
+        av_log(NULL, s->perf.pktRcvDrop ? AV_LOG_WARNING : AV_LOG_VERBOSE, "SrtRequest: time=%ld(ms) recv=%ld loss=%d drop=%d rate=%.2f(Mb/s) rtt=%.2f(ms) bw=%.2f(Mb/s) buf=%d \n",
                 s->perf.msTimeStamp,
                 s->perf.pktRecv,
                 s->perf.pktRcvLoss,
