@@ -72,7 +72,6 @@ typedef struct HTTPContext {
     /* Used if "Transfer-Encoding: chunked" otherwise -1. */
     uint64_t chunksize;
     int chunkend;
-    uint64_t off_4k;
     uint64_t off, end_off, filesize;
     char *uri;
     char *location;
@@ -1635,15 +1634,10 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
         }
     }
     if (len > 0) {
-        uint64_t off_4k = s->off / 4096;
         s->off += len;
         if (s->chunksize > 0 && s->chunksize != UINT64_MAX) {
             av_assert0(s->chunksize >= len);
             s->chunksize -= len;
-        }
-        if (s->off_4k != off_4k) {
-            s->off_4k = off_4k;
-            av_log(h, AV_LOG_VERBOSE, "Read %"PRIu64" bytes, off_4k = %"PRIu64" \n", s->off, off_4k);
         }
     }
     return len;

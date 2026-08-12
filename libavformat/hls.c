@@ -73,6 +73,7 @@ enum KeyType {
 };
 
 struct segment {
+    int ignored;
     int64_t duration;
     int64_t url_offset;
     int64_t size;
@@ -1015,7 +1016,7 @@ static int parse_playlist(HLSContext *c, const char *url,
                 ret = ensure_playlist(c, &pls, url);
                 if (ret < 0)
                     goto fail;
-                seg = av_malloc(sizeof(struct segment));
+                seg = av_mallocz(sizeof(struct segment));
                 if (!seg) {
                     ret = AVERROR(ENOMEM);
                     goto fail;
@@ -1458,7 +1459,6 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
         if (strcmp(seg->init_section->url, pls->cur_init_section->url) == 0)
             return 0;
 
-
     pls->cur_init_section = NULL;
 
     if (!seg->init_section)
@@ -1594,6 +1594,7 @@ reload:
             return AVERROR_EOF;
         if (!v->finished &&
             av_gettime_relative() - v->last_load_time >= reload_interval) {
+            v->last_load_time = av_gettime_relative();
             if ((ret = parse_playlist(c, v->url, v, NULL)) < 0) {
                 if (ret != AVERROR_EXIT)
                     av_log(v->parent, AV_LOG_WARNING, "Failed to reload playlist %d\n",
@@ -2017,6 +2018,7 @@ static int hls_read_header(AVFormatContext *s)
     HLSContext *c = s->priv_data;
     int ret = 0, i;
     int64_t highest_cur_seq_no = 0;
+    int64_t read_start_time = av_gettime_relative();
 
     c->ctx                = s;
     c->interrupt_callback = &s->interrupt_callback;
@@ -2041,7 +2043,6 @@ static int hls_read_header(AVFormatContext *s)
         av_log(s, AV_LOG_WARNING, "Empty playlist\n");
         return AVERROR_EOF;
     }
-
     /* If the playlist only contained playlists (Master Playlist),
      * parse each individual playlist. */
     if (c->n_playlists > 1 || c->playlists[0]->n_segments == 0) {
@@ -2182,6 +2183,7 @@ static int hls_read_header(AVFormatContext *s)
             pls->pb.pub.pos = 0;
         }
 
+        av_log(s, AV_LOG_INFO, "start probe: %ld ms\n", (av_gettime_relative() - read_start_time) / 1000);
         /*
          * If encryption scheme is SAMPLE-AES and audio setup information is present in external audio track,
          * use that information to find the media format, otherwise probe input data
@@ -2194,11 +2196,13 @@ static int hls_read_header(AVFormatContext *s)
                 if (in_fmt->raw_codec_id == pls->audio_setup_info.codec_id)
                     break;
         } else {
+            int64_t probe_start_time = av_gettime_relative();
             pls->ctx->probesize = s->probesize > 0 ? s->probesize : 1024 * 4;
             pls->ctx->max_analyze_duration = s->max_analyze_duration > 0 ? s->max_analyze_duration : 4 * AV_TIME_BASE;
             pls->ctx->interrupt_callback = s->interrupt_callback;
             url = av_strdup(pls->segments[0]->url);
             ret = av_probe_input_buffer(&pls->pb.pub, &in_fmt, url, NULL, 0, 0);
+            av_log(s, AV_LOG_WARNING, "Probe size: %ld, duration: %ld, time: %ld ms\n", pls->ctx->probesize, pls->ctx->max_analyze_duration, (av_gettime_relative() - probe_start_time) / 1000);
 
             for (int n = 0; n < pls->n_segments; n++)
                 if (ret >= 0)
@@ -2217,6 +2221,7 @@ static int hls_read_header(AVFormatContext *s)
             }
             av_free(url);
         }
+        av_log(s, AV_LOG_INFO, "end probe: %ld ms\n", (av_gettime_relative() - read_start_time) / 1000);
 
         seg = current_segment(pls);
         if (seg && seg->key_type == KEY_SAMPLE_AES) {
@@ -2391,7 +2396,6 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
 
     recheck_discard_flags(s, c->first_packet);
     c->first_packet = 0;
-    // av_log(NULL, AV_LOG_VERBOSE, "enter hls read packet \n");
 
     for (i = 0; i < c->n_playlists; i++) {
         struct playlist *pls = c->playlists[i];
@@ -2410,7 +2414,6 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                         return ret;
                     break;
                 } else {
-                    // av_log(NULL, AV_LOG_VERBOSE, "  read %d:%d dts:%ld \n", i, pls->pkt->stream_index, pls->pkt->dts);
                     /* stream_index check prevents matching picture attachments etc. */
                     if (pls->is_id3_timestamped && pls->pkt->stream_index == 0) {
                         /* audio elementary streams are id3 timestamped */
@@ -2430,9 +2433,32 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                     memcpy(c->crypto_ctx.key, pls->key, sizeof(pls->key));
                     ff_hls_senc_decrypt_frame(codec_id, &c->crypto_ctx, pls->pkt);
                 }
-
+                if (seg && seg->ignored) {
+                    av_log(NULL, AV_LOG_INFO, "segment:%ld ignored:%d \n", pls->cur_seq_no - pls->start_seq_no, seg->ignored);
+                    av_packet_unref(pls->pkt);
+                    continue;
+                }
+#if 0
                 if (pls->seek_timestamp == AV_NOPTS_VALUE)
                     break;
+#else /* VOD 跳过异常时间戳 */
+                if (pls->seek_timestamp == AV_NOPTS_VALUE) {
+                    if (!(c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE) && AV_NOPTS_VALUE != c->cur_timestamp && AV_NOPTS_VALUE != pls->pkt->dts) {
+                       int64_t dts_timestamp = av_rescale_q(pls->pkt->dts, get_timebase(pls), AV_TIME_BASE_Q);
+                       if (abs(c->cur_timestamp - dts_timestamp) > 30 * AV_TIME_BASE) {
+                           if (seg) seg->ignored = 1;
+                           av_log(NULL, AV_LOG_INFO,
+                                  "  skip segment:%ld %d:%p index:%d dts:%ld cur:%ld \n",
+                                  pls->cur_seq_no - pls->start_seq_no, i, pls->ctx,
+                                  pls->pkt->stream_index, dts_timestamp, c->cur_timestamp);
+                           av_packet_unref(pls->pkt);
+                           continue;
+                       }
+                     }
+                    break;
+                }
+                av_log(NULL, AV_LOG_VERBOSE, "seek_timestamp:%ld \n", pls->seek_timestamp);
+#endif
 
                 if (pls->seek_stream_index < 0 ||
                     pls->seek_stream_index == pls->pkt->stream_index) {
@@ -2469,7 +2495,6 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                     (mindts != AV_NOPTS_VALUE && compare_ts_with_wrapdetect(dts, pls, mindts, minpls) < 0))
                     minplaylist = i;
             }
-            // av_log(NULL, AV_LOG_VERBOSE, "decide %d:%d dts:%ld min %d:%d dts:%ld\n", i, pls->pkt->stream_index, pls->pkt->dts, minplaylist, c->playlists[minplaylist]->pkt->stream_index, c->playlists[minplaylist]->pkt->dts);
         }
     }
 
@@ -2479,7 +2504,6 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
         AVStream *ist;
         AVStream *st;
 
-        // av_log(NULL, AV_LOG_VERBOSE, "choose %d:%d dts:%ld \n", minplaylist, pls->pkt->stream_index, pls->pkt->dts);
         ret = update_streams_from_subdemuxer(s, pls);
         if (ret < 0) {
             av_packet_unref(pls->pkt);

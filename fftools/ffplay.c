@@ -210,6 +210,17 @@ typedef struct Decoder {
     SDL_Thread *decoder_tid;
 } Decoder;
 
+enum {
+    FFP_DELAY_OPEN_INPUT = 0,
+    FFP_DELAY_FIND_INFO = 1,
+    FFP_DELAY_OPEN_AUDIO,
+    FFP_DELAY_OPEN_VIDEO,
+    FFP_DELAY_LOOP_START,
+    FFP_DELAY_FIRST_PACKET,
+    FFP_DELAY_FIRST_FRAME,
+    FFP_DELAY_COUNT,
+};
+
 typedef struct VideoState {
     SDL_Thread *read_tid;
     const AVInputFormat *iformat;
@@ -315,9 +326,6 @@ typedef struct VideoState {
 
     int last_video_stream, last_audio_stream, last_subtitle_stream;
 
-    // 首屏时间相关
-    int64_t wait_first_frame_start_time;   // 首屏起始等待时间
-
     // 卡顿检测相关
     int64_t stall_start_time;      // 卡顿开始时间
     int64_t total_stall_time;      // 累计卡顿时间
@@ -326,6 +334,12 @@ typedef struct VideoState {
     int64_t last_frame_pts;        // 上一帧的PTS
     int64_t frame_interval;        // 正常帧间隔(us)
     int64_t max_stall_threshold;   // 卡顿阈值(us)
+
+    // 起播耗时相关
+    int64_t wait_first_frame_start_time;    // 起始等待时间
+    int got_first_video_packet;             // 是否已获取到首包
+    int got_first_video_frame;              // 是否已获取到首帧
+    int64_t startup_delays[FFP_DELAY_COUNT];
 
     SDL_cond *continue_read_thread;
 } VideoState;
@@ -1424,7 +1438,7 @@ static void video_display(VideoState *is)
     if (0 != is->wait_first_frame_start_time && is->video_st) {
         int64_t now = av_gettime_relative();
         double cost_ms = (now - is->wait_first_frame_start_time) / 1000.0;
-        av_log(NULL, AV_LOG_INFO,
+        av_log(is->ic, AV_LOG_INFO,
                "First frame displayed, cost %.2f ms (%.2f s) \n",
                cost_ms, cost_ms / 1000.0);
         is->wait_first_frame_start_time = 0;
@@ -1761,7 +1775,7 @@ display:
                         int64_t stall_time = now - is->stall_start_time;
                         is->total_stall_time += stall_time;
                         is->is_stalling = 0;
-                        av_log(NULL, AV_LOG_WARNING, "freeze count %d: %ld ms \n", is->stall_count, stall_time / 1000);
+                        av_log(is->ic, AV_LOG_WARNING, "freeze count %d: %ld ms \n", is->stall_count, stall_time / 1000);
                     }
                 }
             }
@@ -1812,7 +1826,7 @@ display:
 
             av_bprint_init(&buf, 0, AV_BPRINT_SIZE_AUTOMATIC);
             av_bprintf(&buf,
-                      "%7.2f %s:%7.3f fd=%4d d=%5ld/%5ld/%5ld/%5ld/%5ldMS aq=%4d/%5dKB vq=%4d/%5dKB sq=%5dB stall=%d/%0.3fs f=%"PRId64"/%"PRId64"   \r",
+                      "%7.2f %s:%7.3f fd=%4d d=%5ld/%5ld/%5ld/%5ld/%5ldMS aq=%4d/%5dKB vq=%4d/%5dKB sq=%5dB fz=%d/%0.3fs pr=%d f=%"PRId64"/%"PRId64"   \r",
                       get_master_clock(is),
                       (is->audio_st && is->video_st) ? "A-V" : (is->video_st ? "M-V" : (is->audio_st ? "M-A" : "   ")),
                       av_diff,
@@ -1829,6 +1843,7 @@ display:
                       sqsize,
                       is->stall_count,
                       is->total_stall_time / 1000000.0,
+                      is->playback_rate,
                       is->video_st ? is->viddec.avctx->pts_correction_num_faulty_dts : 0,
                       is->video_st ? is->viddec.avctx->pts_correction_num_faulty_pts : 0);
 
@@ -1885,6 +1900,18 @@ static int get_video_frame(VideoState *is, AVFrame *frame)
 
     if (got_picture) {
         double dpts = NAN;
+
+        if (!is->got_first_video_frame) {
+            is->got_first_video_frame = 1;
+            is->startup_delays[FFP_DELAY_FIRST_FRAME] = (av_gettime_relative() - is->wait_first_frame_start_time) / 1000;
+            {
+                char delay_msg[1024] = {0};
+                for (int i = 0; i < FFP_DELAY_COUNT; i++) {
+                    sprintf(delay_msg + strlen(delay_msg), "%ld ", is->startup_delays[i]);
+                }
+                av_log(is->ic, AV_LOG_WARNING, "startup delays: %s\n", delay_msg);
+            }
+        }
 
         if (frame->pts != AV_NOPTS_VALUE)
             dpts = av_q2d(is->video_st->time_base) * frame->pts;
@@ -2939,6 +2966,7 @@ static int read_thread(void *arg)
         scan_all_pmts_set = 1;
     }
     err = avformat_open_input(&ic, is->filename, is->iformat, &format_opts);
+    is->startup_delays[FFP_DELAY_OPEN_INPUT] = (av_gettime_relative() - is->wait_first_frame_start_time) / 1000;
     if (err < 0) {
         print_error(is->filename, err);
         ret = -1;
@@ -2976,6 +3004,7 @@ static int read_thread(void *arg)
             goto fail;
         }
     }
+    is->startup_delays[FFP_DELAY_FIND_INFO] = (av_gettime_relative() - is->wait_first_frame_start_time) / 1000;
 
     if (ic->pb)
         ic->pb->eof_reached = 0; // FIXME hack, ffplay maybe should not use avio_feof() to test for the end
@@ -3056,11 +3085,13 @@ static int read_thread(void *arg)
     /* open the streams */
     if (st_index[AVMEDIA_TYPE_AUDIO] >= 0) {
         stream_component_open(is, st_index[AVMEDIA_TYPE_AUDIO]);
+        is->startup_delays[FFP_DELAY_OPEN_AUDIO] = (av_gettime_relative() - is->wait_first_frame_start_time) / 1000;
     }
 
     ret = -1;
     if (st_index[AVMEDIA_TYPE_VIDEO] >= 0) {
         ret = stream_component_open(is, st_index[AVMEDIA_TYPE_VIDEO]);
+        is->startup_delays[FFP_DELAY_OPEN_VIDEO] = (av_gettime_relative() - is->wait_first_frame_start_time) / 1000;
     }
     if (is->show_mode == SHOW_MODE_NONE)
         is->show_mode = ret >= 0 ? SHOW_MODE_VIDEO : SHOW_MODE_RDFT;
@@ -3078,6 +3109,7 @@ static int read_thread(void *arg)
 
     if (infinite_buffer < 0 && is->realtime)
         infinite_buffer = 1;
+    is->startup_delays[FFP_DELAY_LOOP_START] = (av_gettime_relative() - is->wait_first_frame_start_time) / 1000;
 
     for (;;) {
         if (is->abort_request)
@@ -3197,6 +3229,10 @@ static int read_thread(void *arg)
             packet_queue_put(&is->audioq, pkt);
         } else if (pkt->stream_index == is->video_stream && pkt_in_play_range
                    && !(is->video_st->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+            if (!is->got_first_video_packet) {
+                is->got_first_video_packet = 1;
+                is->startup_delays[FFP_DELAY_FIRST_PACKET] = (av_gettime_relative() - is->wait_first_frame_start_time) / 1000;
+            }
             packet_queue_put(&is->videoq, pkt);
         } else if (pkt->stream_index == is->subtitle_stream && pkt_in_play_range) {
             packet_queue_put(&is->subtitleq, pkt);

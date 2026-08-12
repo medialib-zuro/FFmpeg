@@ -102,7 +102,7 @@ static int brt_recv_init(void *opaque, int64_t blockid, int tracks, int index, c
     if (brt->inited)
     {
         av_log(brt->ctx, AV_LOG_ERROR, "tracks:%d index:%d reinit\n", tracks, index);
-        goto error;
+        return 1; // goto error;
     }
 
     brt->n_target_tracks = tracks;
@@ -137,8 +137,8 @@ static int brt_recv_init(void *opaque, int64_t blockid, int tracks, int index, c
         av_log(brt->ctx, AV_LOG_ERROR, "tracks:%d index:%d failed epoll add\n", tracks, index);
         goto error;
     }
-    av_log(brt->ctx, AV_LOG_VERBOSE,
-           "[%ld] blockid:%ld tracks:%d index:%d flags:%d add epoll:%d fd:%d\n",
+    av_log(brt->ctx, AV_LOG_INFO,
+           "[%ld] init blockid:%ld tracks:%d index:%d flags:%d add epoll:%d fd:%d\n",
            av_gettime() / 1000, blockid, tracks, index, flags, track->epfd, track->evfd);
 
     track->index = index;
@@ -443,7 +443,7 @@ static int brt_read_close(AVFormatContext *s)
     pthread_mutex_destroy(&brt->lock);
     av_freep(&brt->decrypt_key);
     av_freep(&brt->uri);
-    av_fifo_freep(&brt->avpktlist);
+    av_fifo_freep2(&brt->avpktlist);
 
     remove_brt_connect(brt->connectid);
     return 0;
@@ -457,7 +457,7 @@ static int brt_read_header(AVFormatContext *s)
     char host[1024], proto[10], auth[1024];
     char path[MAX_URL_SIZE];
     int port = -1;
-    int64_t start_time, now_time;
+    int64_t start_time;
 
     pthread_mutex_init(&brt->lock, NULL);
     brt->uri = av_strdup(s->url);
@@ -476,7 +476,6 @@ static int brt_read_header(AVFormatContext *s)
 
     start_time = av_gettime_relative();
     brt->ctx = s;
-    brt->timeout = 30 * 1000000; // us
     brt->media_cb.init_callback = brt_recv_init;
     brt->media_cb.data_callback = brt_recv_data;
     brt->media_cb.opaque = brt;
@@ -500,8 +499,7 @@ static int brt_read_header(AVFormatContext *s)
     while (1)
     {
         int n_inited = 0;
-        now_time = av_gettime_relative();
-        if (now_time > start_time + brt->timeout)
+        if (brt->timeout > 0 && av_gettime_relative() > start_time + brt->timeout)
         {
             av_log(s, AV_LOG_ERROR, "%s init timeout\n", brt->uri);
             ret = AVERROR(ETIMEDOUT);
@@ -572,7 +570,7 @@ static int brt_read_packet(AVFormatContext *s, AVPacket *pkt)
 #define OFFSET(x) offsetof(BrtContext, x)
 #define DEC AV_OPT_FLAG_DECODING_PARAM
 static const AVOption options[] = {
-    {"timeout", "Set connect/read timeout", OFFSET(timeout), AV_OPT_TYPE_INT, {.i64 = 30}, 0, INT_MAX, DEC},
+    {"timeout", "Set connect/read timeout", OFFSET(timeout), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, DEC},
     {"key", "Set multidrm decrypt key", OFFSET(decrypt_key), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, DEC},
     {"logfile", "Set brt log file", OFFSET(logfile), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, DEC},
     {NULL},

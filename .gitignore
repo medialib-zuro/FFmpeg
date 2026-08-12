@@ -1,4 +1,6 @@
 .vscode
+.marscode
+tmp
 build
 *.a
 *.o

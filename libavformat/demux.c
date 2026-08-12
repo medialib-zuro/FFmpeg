@@ -2452,7 +2452,7 @@ static int avformat_find_stream_info_internal(AVFormatContext *ic, AVDictionary 
 
     if (ic->pb) {
         FFIOContext *const ctx = ffiocontext(ic->pb);
-        av_log(ic, AV_LOG_DEBUG, "Before avformat_find_stream_info() pos: %"PRId64" bytes read:%"PRId64" seeks:%d nb_streams:%d\n",
+        av_log(ic, AV_LOG_INFO, "Before avformat_find_stream_info() pos: %"PRId64" bytes read:%"PRId64" seeks:%d nb_streams:%d\n",
                avio_tell(ic->pb), ctx->bytes_read, ctx->seek_count, ic->nb_streams);
     }
 
@@ -2519,6 +2519,7 @@ static int avformat_find_stream_info_internal(AVFormatContext *ic, AVDictionary 
         if (!options)
             av_dict_free(&thread_opt);
     }
+    av_log(ic, AV_LOG_INFO, "Before read \n");
 
     read_size = 0;
     for (;;) {
@@ -2541,8 +2542,10 @@ static int avformat_find_stream_info_internal(AVFormatContext *ic, AVDictionary 
             int fps_analyze_framecount = 20;
             int count;
 
-            if (!has_codec_parameters(st, NULL))
+            if (!has_codec_parameters(st, NULL)) {
+                av_log(ic, AV_LOG_INFO, "stream %d has no codec parameters.\n", i);
                 break;
+            }
             /* If the timebase is coarse (like the usual millisecond precision
              * of mkv), we need to analyze more frames to reliably arrive at
              * the correct fps. */
@@ -2975,7 +2978,7 @@ find_stream_info_err:
     }
     if (ic->pb) {
         FFIOContext *const ctx = ffiocontext(ic->pb);
-        av_log(ic, AV_LOG_DEBUG, "After avformat_find_stream_info() pos: %"PRId64" bytes read:%"PRId64" seeks:%d frames:%d\n",
+        av_log(ic, AV_LOG_INFO, "After avformat_find_stream_info() pos: %"PRId64" bytes read:%"PRId64" seeks:%d frames:%d\n",
                avio_tell(ic->pb), ctx->bytes_read, ctx->seek_count, count);
     }
     return ret;
@@ -2987,8 +2990,10 @@ unref_then_goto_end:
 
 int avformat_find_stream_info(AVFormatContext *ic, AVDictionary **options)
 {
+    int ret;
     int64_t start_time = av_gettime();
-    int ret = avformat_find_stream_info_internal(ic, options);
+    av_log(ic, AV_LOG_INFO, "start avformat_find_stream_info\n");
+    ret = avformat_find_stream_info_internal(ic, options);
     av_log(ic, AV_LOG_INFO, "avformat_find_stream_info cost: %"PRId64" ms \n", (av_gettime() - start_time)/1000);
     return ret;
 }
