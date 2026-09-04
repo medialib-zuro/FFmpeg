@@ -67,7 +67,8 @@ const char program_name[] = "ffplay";
 const int program_birth_year = 2003;
 
 #define MAX_QUEUE_SIZE (15 * 1024 * 1024)
-#define MIN_FRAMES 25
+#define MIN_FRAMES 300
+#define MIN_DURATION 5
 #define EXTERNAL_CLOCK_MIN_FRAMES 2
 #define EXTERNAL_CLOCK_MAX_FRAMES 10
 #define NORMAL_PLAYBACK_RATE 100
@@ -2904,7 +2905,7 @@ static int stream_has_enough_packets(AVStream *st, int stream_id, PacketQueue *q
     return stream_id < 0 ||
            queue->abort_request ||
            (st->disposition & AV_DISPOSITION_ATTACHED_PIC) ||
-           queue->nb_packets > MIN_FRAMES && (!queue->duration || av_q2d(st->time_base) * queue->duration > 1.0);
+           queue->nb_packets > MIN_FRAMES && (!queue->duration || av_q2d(st->time_base) * queue->duration > MIN_DURATION);
 }
 
 static int is_realtime(AVFormatContext *s)
@@ -3216,6 +3217,15 @@ static int read_thread(void *arg)
             continue;
         } else {
             is->eof = 0;
+        }
+        /* Update stream indices if they changed (e.g., HLS ABR switching) */
+        if (AVMEDIA_TYPE_VIDEO == ic->streams[pkt->stream_index]->codecpar->codec_type &&
+            AVDISCARD_ALL != ic->streams[pkt->stream_index]->discard &&
+            pkt->stream_index != is->video_stream) {
+            av_log(ic, AV_LOG_INFO, "switch video stream from %d to %d \n", is->video_stream, pkt->stream_index);
+            is->video_stream = pkt->stream_index;
+            is->video_st = ic->streams[pkt->stream_index];
+            is->last_video_stream = pkt->stream_index;
         }
         /* check if packet is in play range specified by user, then queue, otherwise discard */
         stream_start_time = ic->streams[pkt->stream_index]->start_time;

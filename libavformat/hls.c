@@ -45,8 +45,11 @@
 #include "id3v2.h"
 
 #include "hls_sample_encryption.h"
+#include "libavutil/thread.h"
+#include <sys/prctl.h>
 
 #define INITIAL_BUFFER_SIZE 32768
+#define ABR_SEG_BUF_CAPACITY 2*1024*1024
 
 #define MAX_FIELD_LEN 64
 #define MAX_CHARACTERISTICS_LEN 512
@@ -172,6 +175,42 @@ struct playlist {
      * playlist, if any. */
     int n_init_sections;
     struct segment **init_sections;
+
+    /* ABR: throughput measurement of the segment currently being fetched.
+     * These are per playlist: video and audio segments are fetched in
+     * parallel and must not be mixed into a single sample.
+     *
+     * Bandwidth = seg_dl_bytes / (seg_end_time - seg_start_time)
+     * where seg_start_time is when the HTTP request was initiated and
+     * seg_end_time is the timestamp of the last successful read_from_url
+     * call (closest approximation to actual download completion time).
+     * We do NOT use the ABR sampling point time because that is driven
+     * by the player's read logic and may include idle delays. */
+    int64_t seg_dl_bytes;       /* total bytes read for this segment */
+    int64_t seg_start_time;     /* av_gettime_relative() when HTTP request initiated, us */
+    int64_t seg_end_time;       /* av_gettime_relative() of last successful read, us */
+
+    /* ABR async prefetch: a background thread reads segment data into
+     * seg_buf so that seg_end_time is updated independently of the
+     * player's read pace.  When the player's buffer is full and it
+     * stops calling read_data, the download thread keeps draining
+     * the network socket and records the true download completion
+     * time in seg_end_time. */
+    pthread_t       dl_thread;
+    pthread_mutex_t seg_buf_mutex;
+    pthread_cond_t  seg_buf_cond_main;   /* main thread waits on this */
+    pthread_cond_t  seg_buf_cond_bg;     /* background thread waits on this */
+    uint8_t        *seg_buf;             /* ring buffer for segment data */
+    int64_t         seg_buf_size;        /* ring buffer capacity */
+    int64_t         seg_buf_data_len;    /* total bytes written by bg thread */
+    int64_t         seg_buf_read_offset; /* total bytes consumed by main thread */
+    int             seg_buf_eof;         /* bg thread hit EOF */
+    int             seg_buf_error;       /* bg thread error code (0 if EOF only) */
+    int             seg_buf_abort;       /* request bg thread to stop */
+    int             seg_buf_thread_running;
+    int             seg_buf_seg_active;    /* main thread assigned a new segment */
+    int             seg_buf_seg_stopped;   /* bg thread left the download loop */
+    int             seg_buf_bw_capped;     /* buffer was full, stop bw counting */
 };
 
 /*
@@ -232,6 +271,22 @@ typedef struct HLSContext {
     AVIOContext *playlist_pb;
     HLSCryptoContext  crypto_ctx;
     int master_playlist_parsed;
+
+    /* ABR (Adaptive Bitrate) fields */
+    int abr;
+    int active_variant;
+    int n_segment_downloads;   /* segments completed since the last switch */
+    int abr_skip_sample;       /* discard the next throughput sample */
+    int64_t bw_estimation;     /* fast EWMA of the throughput, bits/s */
+    int64_t bw_slow;           /* slow EWMA of the throughput, bits/s */
+    int64_t total_download_bytes;
+    int64_t total_download_time;
+    int abr_need_refresh;
+    int abr_up_backoff;        /* segments left before up-switching is allowed */
+    int abr_ban_count;         /* consecutive emergency down-switches */
+    int64_t abr_banned_bw;     /* bandwidth of the level we had to leave */
+    int abr_comfortable;       /* consecutive segments that were pacing-limited */
+    int64_t seg_buf_capacity;  /* async segment buffer capacity for ABR, bytes */
 } HLSContext;
 
 static void free_segment_dynarray(struct segment **segments, int n_segments)
@@ -263,6 +318,10 @@ static void free_init_section_list(struct playlist *pls)
     pls->n_init_sections = 0;
 }
 
+static void seg_buf_reset(struct playlist *v);
+static void seg_buf_destroy(struct playlist *v);
+static void seg_buf_stop_download(struct playlist *v);
+
 static void free_playlist_list(HLSContext *c)
 {
     int i;
@@ -278,6 +337,8 @@ static void free_playlist_list(HLSContext *c)
         av_freep(&pls->init_sec_buf);
         av_packet_free(&pls->pkt);
         av_freep(&pls->pb.pub.buffer);
+        if (pls->seg_buf)
+            seg_buf_destroy(pls);
         ff_format_io_close(c->ctx, &pls->input);
         pls->input_read_done = 0;
         ff_format_io_close(c->ctx, &pls->input_next);
@@ -996,7 +1057,7 @@ static int parse_playlist(HLSContext *c, const char *url,
                 goto fail;
             }
         } else if (av_strstart(line, "#", NULL)) {
-            av_log(c->ctx, AV_LOG_INFO, "Skip ('%s')\n", line);
+            av_log(c->ctx, AV_LOG_VERBOSE, "Skip ('%s')\n", line);
             continue;
         } else if (line[0]) {
             if (is_variant) {
@@ -1261,8 +1322,11 @@ static void handle_id3(AVIOContext *pb, struct playlist *pls)
         ff_id3v2_free_extra_meta(&extra_meta);
 }
 
+typedef int hls_seg_read_fn(struct playlist *pls, struct segment *seg,
+                            uint8_t *buf, int buf_size);
+
 static void intercept_id3(struct playlist *pls, uint8_t *buf,
-                         int buf_size, int *len)
+                         int buf_size, int *len, hls_seg_read_fn *read_fn)
 {
     /* intercept id3 tags, we do not want to pass them to the raw
      * demuxer on all segment switches */
@@ -1275,7 +1339,7 @@ static void intercept_id3(struct playlist *pls, uint8_t *buf,
     while (1) {
         /* see if we can retrieve enough data for ID3 header */
         if (*len < ID3v2_HEADER_SIZE && buf_size >= ID3v2_HEADER_SIZE) {
-            bytes = read_from_url(pls, seg, buf + *len, ID3v2_HEADER_SIZE - *len);
+            bytes = read_fn(pls, seg, buf + *len, ID3v2_HEADER_SIZE - *len);
             if (bytes > 0) {
 
                 if (bytes == ID3v2_HEADER_SIZE - *len)
@@ -1327,7 +1391,7 @@ static void intercept_id3(struct playlist *pls, uint8_t *buf,
 
             if (remaining > 0) {
                 /* read the rest of the tag in */
-                if (read_from_url(pls, seg, pls->id3_buf + id3_buf_pos, remaining) != remaining)
+                if (read_fn(pls, seg, pls->id3_buf + id3_buf_pos, remaining) != remaining)
                     break;
                 id3_buf_pos += remaining;
                 av_log(pls->parent, AV_LOG_DEBUG, "Stripped additional %d HLS ID3 bytes\n", remaining);
@@ -1341,7 +1405,7 @@ static void intercept_id3(struct playlist *pls, uint8_t *buf,
 
     /* re-fill buffer for the caller unless EOF */
     if (*len >= 0 && (fill_buf || *len == 0)) {
-        bytes = read_from_url(pls, seg, buf + *len, buf_size - *len);
+        bytes = read_fn(pls, seg, buf + *len, buf_size - *len);
 
         /* ignore error if we already had some data */
         if (bytes >= 0)
@@ -1558,6 +1622,653 @@ static int playlist_needed(struct playlist *pls)
     return 0;
 }
 
+static int64_t select_cur_seq_no(HLSContext *c, struct playlist *pls);
+
+/*
+ * ABR tuning knobs.
+ *
+ * Throughput is measured as:
+ *   bandwidth = seg_dl_bytes / (seg_end_time - seg_start_time)
+ * where:
+ *   seg_start_time = timestamp before open_input (HTTP request initiation)
+ *   seg_end_time   = timestamp of the last successful read_from_url
+ *                    (closest approximation to actual download completion)
+ *
+ * We do NOT use av_gettime_relative() at the ABR sampling point because
+ * that is driven by the player's read logic and may include idle delays
+ * between download completion and the next read_data call.
+ */
+/* Samples smaller than this are noise (tail of a segment, tiny renditions). */
+#define ABR_MIN_SAMPLE_BYTES       (16 * 1024)
+#define ABR_MIN_SAMPLE_TIME        (100 * 1000) /* us */
+/* Weight of a new sample in the fast / slow EWMA, out of 10. */
+#define ABR_FAST_WEIGHT            3
+#define ABR_SLOW_WEIGHT            1
+/* Down-switch as soon as the current variant needs more than 9/10 of the
+ * estimated bandwidth, up-switch only with a 3/2 safety margin. */
+#define ABR_DOWN_MARGIN_NUM        9
+#define ABR_DOWN_MARGIN_DEN        10
+#define ABR_UP_MARGIN_NUM          3
+#define ABR_UP_MARGIN_DEN          2
+/* Minimum number of segments between two up-switches (dwell time). */
+#define ABR_MIN_SEGMENTS_BETWEEN_SWITCH 4
+/* Probe one level up after that many consecutive segments that were paced,
+ * i.e. that we downloaded without ever having to wait for the network. */
+#define ABR_PROBE_SEGMENTS         3
+/* After an emergency down-switch, up-switching back is banned for
+ * ABR_BAN_BASE << ban_count segments (exponential backoff, capped). */
+#define ABR_BAN_BASE               4
+#define ABR_MAX_BAN_SEGMENTS       64
+
+static void update_bandwidth_estimate(HLSContext *c, int64_t seg_bytes, int64_t seg_time_us)
+{
+    int64_t seg_bw;
+
+    if (seg_time_us < ABR_MIN_SAMPLE_TIME || seg_bytes < ABR_MIN_SAMPLE_BYTES)
+        return;
+
+    /* bits per second */
+    seg_bw = av_rescale(seg_bytes * 8, AV_TIME_BASE, seg_time_us);
+    if (seg_bw <= 0)
+        return;
+
+    c->total_download_bytes += seg_bytes;
+    c->total_download_time  += seg_time_us;
+
+    if (c->bw_estimation == 0) {
+        c->bw_estimation = seg_bw;
+        c->bw_slow       = seg_bw;
+    } else {
+        /* Fast estimate: follows a sudden drop within a couple of segments. */
+        c->bw_estimation = (ABR_FAST_WEIGHT * seg_bw +
+                            (10 - ABR_FAST_WEIGHT) * c->bw_estimation) / 10;
+        /* Slow estimate: smooths out single segment spikes, e.g. a segment
+         * that was already sitting in a socket buffer or was prefetched by
+         * http_multiple. */
+        c->bw_slow = (ABR_SLOW_WEIGHT * seg_bw +
+                      (10 - ABR_SLOW_WEIGHT) * c->bw_slow) / 10;
+    }
+}
+
+static int variant_usable(struct variant *var)
+{
+    return var && var->bandwidth > 0 && var->n_playlists > 0 &&
+           var->playlists[0] && !var->playlists[0]->broken;
+}
+
+static int select_abr_variant(HLSContext *c)
+{
+    struct variant *cur;
+    int64_t bw_fast, bw_safe;
+    int i, down = -1, up = -1, probe;
+
+    if (c->active_variant < 0 || c->active_variant >= c->n_variants)
+        return c->active_variant;
+    if (c->bw_estimation <= 0)
+        return c->active_variant;
+
+    cur = c->variants[c->active_variant];
+    if (!variant_usable(cur))
+        return c->active_variant;
+
+    bw_fast = c->bw_estimation;
+    /* Up-switching is based on the pessimistic estimate: a single fast
+     * segment must never be enough to move up. */
+    bw_safe = FFMIN(c->bw_estimation, c->bw_slow);
+
+    /* The current variant no longer fits: switch down now, before the
+     * buffer runs dry. Pick the highest variant that does fit. */
+    if ((int64_t)cur->bandwidth * ABR_DOWN_MARGIN_DEN > bw_fast * ABR_DOWN_MARGIN_NUM) {
+        for (i = 0; i < c->n_variants; i++) {
+            struct variant *var = c->variants[i];
+            if (!variant_usable(var))
+                continue;
+            if ((int64_t)var->bandwidth * ABR_DOWN_MARGIN_DEN > bw_fast * ABR_DOWN_MARGIN_NUM)
+                continue;
+            if (down < 0 || c->variants[down]->bandwidth < var->bandwidth)
+                down = i;
+        }
+        if (down < 0 || down == c->active_variant)
+            return c->active_variant;
+        /* Only move down if that is really a lower level. */
+        return c->variants[down]->bandwidth < cur->bandwidth ? down : c->active_variant;
+    }
+
+    /* Switching up is what causes most of the oscillation, so it is heavily
+     * gated: a dwell time, a safety margin and a ban on the level we had to
+     * leave recently. Only one step up at a time.
+     * An exception: if we have been comfortably keeping up for long enough
+     * (pacing-limited, the buffer is full or the live edge limits us), we
+     * may probe one level up even without the bandwidth margin, because a
+     * valid throughput sample is simply not available. */
+    if (c->n_segment_downloads < ABR_MIN_SEGMENTS_BETWEEN_SWITCH ||
+        c->abr_up_backoff > 0) {
+        av_log(NULL, AV_LOG_INFO, "segments:%d up:%d", c->n_segment_downloads, c->abr_up_backoff);
+        return c->active_variant;
+    }
+
+    probe = c->abr_comfortable >= ABR_PROBE_SEGMENTS;
+
+    for (i = 0; i < c->n_variants; i++) {
+        struct variant *var = c->variants[i];
+        if (!variant_usable(var))
+            continue;
+        if (var->bandwidth <= cur->bandwidth)
+            continue;
+        /* Never go back to a level we just failed at, and never above what
+         * the ban covers. */
+        if (c->abr_banned_bw > 0 && var->bandwidth >= c->abr_banned_bw)
+            continue;
+        /* Probe relaxes the safety margin (ABR_UP_MARGIN) but still
+         * requires the variant to fit within the raw estimate. */
+        if (probe) {
+            if ((int64_t)var->bandwidth > bw_fast)
+                continue;
+        } else {
+            if ((int64_t)var->bandwidth * ABR_UP_MARGIN_NUM > bw_safe * ABR_UP_MARGIN_DEN)
+                continue;
+        }
+        /* one step up: the lowest variant above the current one */
+        if (up < 0 || var->bandwidth < c->variants[up]->bandwidth)
+            up = i;
+    }
+
+    return up < 0 ? c->active_variant : up;
+}
+
+static void hls_reset_reading(struct playlist *pls)
+{
+    /* Stop async download thread before closing input */
+    seg_buf_stop_download(pls);
+
+    /* Reset reading */
+    ff_format_io_close(pls->parent, &pls->input);
+    pls->input = NULL;
+    pls->input_read_done = 0;
+    ff_format_io_close(pls->parent, &pls->input_next);
+    pls->input_next = NULL;
+    pls->input_next_requested = 0;
+    pls->cur_seg_offset = 0;
+    pls->cur_init_section = NULL;
+    /* Reset EOF flag */
+    pls->pb.pub.eof_reached = 0;
+    /* Clear any buffered data */
+    pls->pb.pub.buf_end = pls->pb.pub.buf_ptr = pls->pb.pub.buffer;
+    /* Reset the position */
+    pls->pb.pub.pos = 0;
+    /* The bytes read so far no longer belong to a usable ABR sample */
+    pls->seg_dl_bytes    = 0;
+    pls->seg_start_time  = 0;
+    pls->seg_end_time    = 0;
+    /* Reset async buffer state */
+    if (pls->seg_buf)
+        seg_buf_reset(pls);
+}
+
+static int nested_io_open(AVFormatContext *s, AVIOContext **pb, const char *url,
+                           int flags, AVDictionary **opts);
+static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
+                                             AVStream *ist);
+
+static int activate_variant(HLSContext *c, int var_idx)
+{
+    struct variant *var;
+    int i, j, changed = 0;
+    int ret = 0;
+
+    if (var_idx < 0 || var_idx >= c->n_variants)
+        return 0;
+
+    if (var_idx == c->active_variant)
+        return 0;
+
+    var = c->variants[var_idx];
+
+    /* deactivate all playlists of the old variant */
+    if (c->active_variant >= 0) {
+        struct variant *old_var = c->variants[c->active_variant];
+        for (i = 0; i < old_var->n_playlists; i++) {
+            struct playlist *pls = old_var->playlists[i];
+            int shared = 0;
+            for (j = 0; j < var->n_playlists; j++) {
+                if (var->playlists[j] == pls) {
+                    shared = 1;
+                    break;
+                }
+            }
+            if (!shared && pls->needed) {
+                pls->needed = 0;
+                hls_reset_reading(pls);
+                changed = 1;
+            }
+        }
+    }
+
+    /* activate playlists of the new variant */
+    for (i = 0; i < var->n_playlists; i++) {
+        struct playlist *pls = var->playlists[i];
+        if (!pls->needed) {
+            pls->needed = 1;
+            hls_reset_reading(pls);
+            for (j = 0; j < pls->n_main_streams; j++) {
+                pls->main_streams[j]->discard = AVDISCARD_NONE;
+            }
+
+            /* Reopen sub-demuxer to parse the new variant's init segment.
+             * This is essential for fmp4 where SPS/PPS parameters are only
+             * in the init segment (moov box), not in media segments. */
+            if (pls->ctx) {
+                pls->ctx->pb = NULL;
+                avformat_close_input(&pls->ctx);
+            }
+
+            pls->ctx = avformat_alloc_context();
+            if (!pls->ctx)
+                return AVERROR(ENOMEM);
+
+            pls->ctx->pb       = &pls->pb.pub;
+            pls->ctx->io_open  = nested_io_open;
+            pls->ctx->flags   |= c->ctx->flags & ~AVFMT_FLAG_CUSTOM_IO;
+
+            ret = ff_copy_whiteblacklists(pls->ctx, c->ctx);
+            if (ret < 0)
+                return ret;
+
+            {
+                AVDictionary *opts = NULL;
+                av_dict_copy(&opts, c->seg_format_opts, 0);
+                ret = avformat_open_input(&pls->ctx, pls->segments[0]->url, NULL, &opts);
+                av_dict_free(&opts);
+                if (ret < 0) {
+                    av_log(c->ctx, AV_LOG_ERROR,
+                           "ABR: Failed to reopen sub-demuxer for variant %d playlist '%s'\n",
+                           var_idx, pls->url);
+                    return ret;
+                }
+            }
+
+            pls->has_noheader_flag = !!(pls->ctx->ctx_flags & AVFMTCTX_NOHEADER);
+
+            /* Update main streams' codecpar from the new sub-demuxer.
+             * set_stream_info_from_input_stream sets need_context_update=1,
+             * which triggers decoder reinitialization on the next av_read_frame. */
+            for (j = 0; j < pls->n_main_streams && j < pls->ctx->nb_streams; j++) {
+                set_stream_info_from_input_stream(pls->main_streams[j], pls,
+                                                  pls->ctx->streams[j]);
+            }
+
+            changed = 1;
+        }
+    }
+
+    c->active_variant = var_idx;
+    c->abr_need_refresh = 0;
+
+    return changed;
+}
+
+/* ===== ABR async segment buffer =====
+ *
+ * A persistent background thread + fixed-capacity buffer decouples the
+ * network download from the player's read pace.
+ *
+ * Design:
+ *   - Fixed-size buffer (abr_seg_buf_size, default 4 MB).  No dynamic
+ *     growth — memory usage is bounded.
+ *   - The background thread reads from the HTTP socket and appends to
+ *     seg_buf.  When the buffer is full the thread blocks on
+ *     seg_buf_cond_bg until the main thread consumes data.
+ *   - Once the buffer has ever been full (seg_buf_bw_capped = 1),
+ *     subsequent bytes and time are NO LONGER counted in seg_dl_bytes /
+ *     seg_end_time.  The bandwidth estimate is based solely on the
+ *     initial download burst before any pacing interference, which is
+ *     the most accurate sample.
+ *   - Thread lifecycle: created once in seg_buf_init(), sleeps between
+ *     segments, joined only in seg_buf_destroy().
+ *   - seg_buf_stop_download() waits for the download thread to
+ *     acknowledge (seg_buf_seg_stopped) so that the main thread can
+ *     safely close v->input afterwards.  A combined interrupt callback
+ *     ensures that a blocked read_from_url is interrupted when
+ *     seg_buf_seg_active is cleared.
+ */
+
+#define SEG_BUF_CHUNK_SIZE 32768
+
+/* Combined interrupt callback for the download thread: checks both
+ * the original user interrupt and whether the segment has been
+ * deactivated (seg_buf_seg_active == 0). */
+typedef struct HLSDlInterruptCtx {
+    AVIOInterruptCB  orig_cb;
+    struct playlist *pls;
+} HLSDlInterruptCtx;
+
+static int hls_dl_interrupt_cb(void *opaque)
+{
+    HLSDlInterruptCtx *ictx = opaque;
+    if (ff_check_interrupt(&ictx->orig_cb))
+        return 1;
+    if (!ictx->pls->seg_buf_seg_active)
+        return 1;
+    return 0;
+}
+
+static void seg_buf_reset(struct playlist *v)
+{
+    v->seg_buf_data_len   = 0;
+    v->seg_buf_read_offset = 0;
+    v->seg_buf_eof        = 0;
+    v->seg_buf_error      = 0;
+    v->seg_buf_seg_active  = 0;
+    v->seg_buf_seg_stopped = 0;
+    v->seg_buf_bw_capped   = 0;
+}
+
+static void *seg_buf_download_thread(void *arg);
+
+static int seg_buf_init(struct playlist *v, int64_t capacity)
+{
+    int ret;
+    if (capacity <= 0)
+        capacity = ABR_SEG_BUF_CAPACITY;
+
+    v->seg_buf = av_malloc(capacity);
+    if (!v->seg_buf)
+        return AVERROR(ENOMEM);
+    v->seg_buf_size = capacity;
+    seg_buf_reset(v);
+    v->seg_buf_abort          = 0;
+    v->seg_buf_thread_running = 0;
+
+    ret = pthread_mutex_init(&v->seg_buf_mutex, NULL);
+    if (ret)
+        return AVERROR(ret);
+    ret = pthread_cond_init(&v->seg_buf_cond_main, NULL);
+    if (ret)
+        return AVERROR(ret);
+    ret = pthread_cond_init(&v->seg_buf_cond_bg, NULL);
+    if (ret)
+        return AVERROR(ret);
+
+    ret = pthread_create(&v->dl_thread, NULL, seg_buf_download_thread, v);
+    if (ret) {
+        pthread_mutex_destroy(&v->seg_buf_mutex);
+        pthread_cond_destroy(&v->seg_buf_cond_main);
+        pthread_cond_destroy(&v->seg_buf_cond_bg);
+        av_freep(&v->seg_buf);
+        return AVERROR(ret);
+    }
+    v->seg_buf_thread_running = 1;
+
+    return 0;
+}
+
+static void seg_buf_destroy(struct playlist *v)
+{
+    if (v->seg_buf_thread_running) {
+        pthread_mutex_lock(&v->seg_buf_mutex);
+        v->seg_buf_abort = 1;
+        pthread_cond_signal(&v->seg_buf_cond_bg);
+        pthread_mutex_unlock(&v->seg_buf_mutex);
+        pthread_join(v->dl_thread, NULL);
+        v->seg_buf_thread_running = 0;
+    }
+
+    av_freep(&v->seg_buf);
+    v->seg_buf_size = 0;
+    seg_buf_reset(v);
+    pthread_mutex_destroy(&v->seg_buf_mutex);
+    pthread_cond_destroy(&v->seg_buf_cond_main);
+    pthread_cond_destroy(&v->seg_buf_cond_bg);
+}
+
+static void seg_buf_stop_download(struct playlist *v)
+{
+    if (!v->seg_buf_thread_running)
+        return;
+
+    pthread_mutex_lock(&v->seg_buf_mutex);
+    if (!v->seg_buf_seg_active) {
+        /* Already stopped or never started — nothing to do. */
+        pthread_mutex_unlock(&v->seg_buf_mutex);
+        return;
+    }
+    av_log(v->ctx, AV_LOG_INFO, " %d stop download, left:%ld \n", v->index, v->seg_buf_data_len - v->seg_buf_read_offset);
+    v->seg_buf_seg_active  = 0;
+    v->seg_buf_seg_stopped = 0;
+    v->seg_buf_eof         = 1;
+    pthread_cond_signal(&v->seg_buf_cond_bg);
+    pthread_cond_signal(&v->seg_buf_cond_main);
+
+    /* Wait until the download thread has left the download loop
+     * and is no longer calling read_from_url / using v->input.
+     * The thread will set seg_buf_seg_stopped = 1 and signal us.
+     *
+     * If the thread is blocked in read_from_url, the interrupt
+     * callback (hls_dl_interrupt_cb) will cause avio_read to
+     * return AVERROR_EXIT, and the thread will notice
+     * !seg_buf_seg_active and break out. */
+    while (!v->seg_buf_seg_stopped && !v->seg_buf_abort)
+        pthread_cond_wait(&v->seg_buf_cond_main, &v->seg_buf_mutex);
+    pthread_mutex_unlock(&v->seg_buf_mutex);
+}
+
+static void *seg_buf_download_thread(void *arg)
+{
+    struct playlist *v = arg;
+    char thread_name[16] = {'\0'};
+    uint8_t tmp_buf[SEG_BUF_CHUNK_SIZE];
+    HLSDlInterruptCtx ictx;
+    AVIOInterruptCB orig_input_cb;
+    int input_cb_saved = 0;
+
+    {
+        snprintf(thread_name, sizeof(thread_name), "hls-dl:%d", v->index);
+        prctl(PR_SET_NAME, thread_name);
+    }
+
+    ictx.pls = v;
+    av_log(v->ctx, AV_LOG_INFO, " %s start thread \n", thread_name);
+
+    while (1) {
+        int ret;
+        struct segment *seg;
+        URLContext *uc;
+
+        /* Wait for a new segment assignment from the main thread. */
+        pthread_mutex_lock(&v->seg_buf_mutex);
+        while (!v->seg_buf_seg_active && !v->seg_buf_abort) {
+            pthread_cond_wait(&v->seg_buf_cond_bg, &v->seg_buf_mutex);
+        }
+        if (v->seg_buf_abort) {
+            pthread_mutex_unlock(&v->seg_buf_mutex);
+            break;
+        }
+        pthread_mutex_unlock(&v->seg_buf_mutex);
+
+        /* Install combined interrupt callback on v->input so that
+         * avio_read is interrupted when seg_buf_seg_active is cleared
+         * (by seg_buf_stop_download). */
+        uc = ffio_geturlcontext(v->input);
+        if (uc) {
+            orig_input_cb      = uc->interrupt_callback;
+            ictx.orig_cb       = orig_input_cb;
+            uc->interrupt_callback.callback = hls_dl_interrupt_cb;
+            uc->interrupt_callback.opaque   = &ictx;
+            input_cb_saved = 1;
+        }
+
+        av_log(v->ctx, AV_LOG_VERBOSE, " %s start download \n", thread_name);
+        /* Download loop for the current segment. */
+        while (1) {
+            int64_t available, free_space;
+            int to_read;
+
+            if (v->seg_buf_abort)
+                goto dl_done;
+
+            pthread_mutex_lock(&v->seg_buf_mutex);
+            /* Wait for free space in the buffer. */
+            while (v->seg_buf_seg_active && !v->seg_buf_abort) {
+                available  = v->seg_buf_data_len - v->seg_buf_read_offset;
+                free_space = v->seg_buf_size - available;
+                if (free_space > 0)
+                    break;
+                v->seg_buf_bw_capped = 1;
+                pthread_cond_wait(&v->seg_buf_cond_bg, &v->seg_buf_mutex);
+            }
+            if (v->seg_buf_abort) {
+                pthread_mutex_unlock(&v->seg_buf_mutex);
+                goto dl_done;
+            }
+            if (!v->seg_buf_seg_active) {
+                pthread_mutex_unlock(&v->seg_buf_mutex);
+                break;
+            }
+            to_read = FFMIN(SEG_BUF_CHUNK_SIZE, free_space);
+            pthread_mutex_unlock(&v->seg_buf_mutex);
+
+            seg = current_segment(v);
+            if (!seg) {
+                av_log(v->ctx, AV_LOG_WARNING, " %s null segment \n", thread_name);
+                pthread_mutex_lock(&v->seg_buf_mutex);
+                v->seg_buf_eof        = 1;
+                v->seg_buf_error      = AVERROR_EOF;
+                v->seg_buf_seg_active = 0;
+                if (!v->seg_buf_bw_capped)
+                    v->seg_end_time = av_gettime_relative();
+                pthread_cond_signal(&v->seg_buf_cond_main);
+                pthread_mutex_unlock(&v->seg_buf_mutex);
+                break;
+            }
+
+            ret = read_from_url(v, seg, tmp_buf, to_read);
+            av_log(v->ctx, AV_LOG_VERBOSE, " %s %d read segment:%s \n", thread_name, ret, seg->url);
+
+            pthread_mutex_lock(&v->seg_buf_mutex);
+            if (v->seg_buf_abort) {
+                pthread_mutex_unlock(&v->seg_buf_mutex);
+                goto dl_done;
+            }
+            if (!v->seg_buf_seg_active) {
+                pthread_mutex_unlock(&v->seg_buf_mutex);
+                break;
+            }
+
+            if (ret > 0) {
+                memcpy(v->seg_buf + v->seg_buf_data_len, tmp_buf, ret);
+                v->seg_buf_data_len += ret;
+
+                if (!v->seg_buf_bw_capped) {
+                    v->seg_dl_bytes += ret;
+                    v->seg_end_time  = av_gettime_relative();
+                }
+
+                pthread_cond_signal(&v->seg_buf_cond_main);
+                pthread_mutex_unlock(&v->seg_buf_mutex);
+            } else {
+                av_log(v->ctx, AV_LOG_VERBOSE, " %s read error:%s \n", thread_name, av_err2str(ret));
+                v->seg_buf_eof = 1;
+                if (ret < 0)
+                    v->seg_buf_error = ret;
+                v->seg_buf_seg_active = 0;
+                if (!v->seg_buf_bw_capped)
+                    v->seg_end_time = av_gettime_relative();
+                pthread_cond_signal(&v->seg_buf_cond_main);
+                pthread_mutex_unlock(&v->seg_buf_mutex);
+                break;
+            }
+        }
+
+dl_done:
+        av_log(v->ctx, AV_LOG_VERBOSE, " %s finish download segment\n", thread_name);
+        /* Restore original interrupt callback. */
+        if (input_cb_saved) {
+            uc = ffio_geturlcontext(v->input);
+            if (uc)
+                uc->interrupt_callback = orig_input_cb;
+            input_cb_saved = 0;
+        }
+
+        /* Acknowledge: we have left the download loop and are no
+         * longer using v->input.  Wake seg_buf_stop_download() if
+         * it is waiting for us. */
+        pthread_mutex_lock(&v->seg_buf_mutex);
+        v->seg_buf_seg_stopped = 1;
+        pthread_cond_signal(&v->seg_buf_cond_main);
+        pthread_mutex_unlock(&v->seg_buf_mutex);
+    }
+    av_log(v->ctx, AV_LOG_INFO, " %s stop thread\n", thread_name);
+
+    return NULL;
+}
+
+static int seg_buf_start_download(struct playlist *v)
+{
+    pthread_mutex_lock(&v->seg_buf_mutex);
+    seg_buf_reset(v);
+    v->seg_buf_seg_active = 1;
+    pthread_cond_signal(&v->seg_buf_cond_bg);
+    pthread_mutex_unlock(&v->seg_buf_mutex);
+    return 0;
+}
+
+static int seg_buf_read(struct playlist *v, struct segment *seg,
+                        uint8_t *buf, int buf_size)
+{
+    int total_read = 0;
+    HLSContext *c = v->parent->priv_data;
+
+    pthread_mutex_lock(&v->seg_buf_mutex);
+
+    while (buf_size > 0) {
+        int64_t available;
+        int to_copy;
+
+        if (ff_check_interrupt(c->interrupt_callback)) {
+            total_read = total_read > 0 ? total_read : AVERROR_EXIT;
+            break;
+        }
+
+        available = v->seg_buf_data_len - v->seg_buf_read_offset;
+
+        if (available > 0) {
+            to_copy = FFMIN(buf_size, (int64_t)available);
+            memcpy(buf, v->seg_buf + v->seg_buf_read_offset, to_copy);
+
+            buf                    += to_copy;
+            buf_size               -= to_copy;
+            v->seg_buf_read_offset += to_copy;
+            total_read             += to_copy;
+
+            /* Compact: slide unread data to the front of seg_buf so
+             * that seg_buf_data_len never exceeds seg_buf_size. */
+            if (v->seg_buf_read_offset > 0) {
+                int64_t remaining = v->seg_buf_data_len - v->seg_buf_read_offset;
+                if (remaining > 0)
+                    memmove(v->seg_buf, v->seg_buf + v->seg_buf_read_offset, remaining);
+                v->seg_buf_data_len   = remaining;
+                v->seg_buf_read_offset = 0;
+            }
+
+            pthread_cond_signal(&v->seg_buf_cond_bg);
+            break;
+        } else if (v->seg_buf_eof) {
+            if (total_read == 0)
+                total_read = v->seg_buf_error ? v->seg_buf_error : AVERROR_EOF;
+            break;
+        }
+
+        pthread_cond_wait(&v->seg_buf_cond_main, &v->seg_buf_mutex);
+    }
+
+    pthread_cond_signal(&v->seg_buf_cond_bg);
+    pthread_mutex_unlock(&v->seg_buf_mutex);
+
+    return total_read;
+}
+
+/* ===== end ABR async segment buffer ===== */
+
 static int read_data(void *opaque, uint8_t *buf, int buf_size)
 {
     struct playlist *v = opaque;
@@ -1582,6 +2293,86 @@ restart:
             av_log(v->parent, AV_LOG_INFO, "No longer receiving playlist %d ('%s')\n",
                    v->index, v->url);
             return AVERROR_EOF;
+        }
+
+        /* ABR: the previous segment of this playlist has been downloaded,
+         * turn it into a throughput sample and check whether the variant
+         * should be changed. */
+        if (c->abr && v->seg_dl_bytes > 0 && v->seg_start_time > 0 && v->seg_end_time > 0) {
+            int64_t dl_time = v->seg_end_time - v->seg_start_time;
+
+            if (c->abr_skip_sample) {
+                /* The first segment after a switch also pays for re-opening
+                 * the sub-demuxer and for the init segment, discard it. */
+                c->abr_skip_sample = 0;
+                c->abr_comfortable = 0;
+            } else if (dl_time > 0) {
+                /* bandwidth = seg_dl_bytes / dl_time
+                 * where dl_time = seg_end_time - seg_start_time:
+                 *   seg_start_time = before open_input (HTTP request initiation)
+                 *   seg_end_time   = last successful read_from_url
+                 * Using seg_end_time (not av_gettime_relative() at the ABR
+                 * sampling point) avoids idle delays introduced by the
+                 * player's read pacing. */
+                update_bandwidth_estimate(c, v->seg_dl_bytes, dl_time);
+                c->abr_comfortable = 0;
+                av_log(v->parent, AV_LOG_WARNING,
+                       "ABR: sample %"PRId64" kbps (%"PRId64" bytes, %"PRId64" ms)"
+                       ", estimate %"PRId64" / %"PRId64" kbps\n",
+                       av_rescale(v->seg_dl_bytes * 8, 1000, dl_time),
+                       v->seg_dl_bytes, dl_time / 1000,
+                       c->bw_estimation / 1000, c->bw_slow / 1000);
+            }
+            v->seg_dl_bytes    = 0;
+            v->seg_start_time  = 0;
+            v->seg_end_time    = 0;
+        }
+
+        if (c->abr && c->n_variants > 1 && c->bw_estimation > 0) {
+            int prev = c->active_variant;
+            int best = select_abr_variant(c);
+
+            if (best != prev) {
+                int up = 0;
+
+                if (prev >= 0 && prev < c->n_variants && variant_usable(c->variants[prev]))
+                    up = c->variants[best]->bandwidth > c->variants[prev]->bandwidth;
+
+                if (activate_variant(c, best)) {
+                    c->n_segment_downloads = 0;
+                    c->abr_skip_sample = 1;
+                    c->abr_comfortable = 0;
+
+                    if (up) {
+                        c->abr_ban_count = 0;
+                    } else if (prev >= 0 && prev < c->n_variants) {
+                        /* We just failed at this level: ban up-switching back to
+                        * it, with an exponential backoff so that a link sitting
+                        * right on the boundary stops oscillating. */
+                        c->abr_banned_bw = c->variants[prev]->bandwidth;
+                        c->abr_ban_count++;
+                        c->abr_up_backoff = FFMIN(ABR_MAX_BAN_SEGMENTS,
+                                                ABR_BAN_BASE << FFMIN(c->abr_ban_count - 1, 6));
+                    }
+
+                    av_log(v->parent, AV_LOG_WARNING,
+                        "ABR: %s to variant %d/%d (kbps bw:%d estimate %"PRId64")\n",
+                        up ? "switching up" : "switching down",
+                        best, c->n_variants, c->variants[best]->bandwidth / 1000, c->bw_estimation / 1000);
+                }
+
+                /* restart with the new active variant's playlist */
+                if (!v->needed) {
+                    av_log(v->parent, AV_LOG_WARNING, "ABR: No longer receiving playlist %p %d ('%s')\n",
+                           v, v->index, v->url);
+                    return AVERROR_EOF;
+                }
+            }
+
+            if (c->abr_up_backoff > 0)
+                c->abr_up_backoff--;
+            if (c->abr_up_backoff == 0)
+                c->abr_banned_bw = 0;
         }
 
         /* If this is a live stream and the reload interval has elapsed since
@@ -1644,11 +2435,17 @@ reload:
             return ret;
 
         if (c->http_multiple == 1 && v->input_next_requested) {
+            seg_buf_stop_download(v);
             FFSWAP(AVIOContext *, v->input, v->input_next);
             v->cur_seg_offset = 0;
             v->input_next_requested = 0;
             ret = 0;
         } else {
+            /* ABR: record the time before the HTTP request is initiated.
+            * This is the start of the download window for bandwidth
+            * estimation: bandwidth = bytes / (end - start). */
+            if (c->abr)
+                v->seg_start_time = av_gettime_relative();
             ret = open_input(c, v, seg, &v->input);
         }
         if (ret < 0) {
@@ -1661,6 +2458,21 @@ reload:
             goto reload;
         }
         just_opened = 1;
+        /* ABR: reset byte counter for the new segment.
+         * seg_start_time was already set before open_input. */
+        if (c->abr) {
+            v->seg_dl_bytes = 0;
+            /* Start async download thread to drain the network socket
+             * independently of the player's read pace, so that
+             * seg_end_time reflects the true download completion. */
+            if (v->seg_buf) {
+                ret = seg_buf_start_download(v);
+                if (ret < 0)
+                    av_log(v->parent, AV_LOG_WARNING,
+                           "ABR: failed to start async download thread: %s\n",
+                           av_err2str(ret));
+            }
+        }
     }
 
     if (c->http_multiple == -1) {
@@ -1696,16 +2508,25 @@ reload:
     }
 
     seg = current_segment(v);
-    ret = read_from_url(v, seg, buf, buf_size);
+    if (c->abr && v->seg_buf) {
+        ret = seg_buf_read(v, seg, buf, buf_size);
+    } else {
+        ret = read_from_url(v, seg, buf, buf_size);
+    }
     if (ret > 0) {
         if (just_opened && v->is_id3_timestamped != 0) {
             /* Intercept ID3 tags here, elementary audio streams are required
              * to convey timestamps using them in the beginning of each segment. */
-            intercept_id3(v, buf, buf_size, &ret);
+            hls_seg_read_fn *id3_read_fn =
+                (c->abr && v->seg_buf) ? seg_buf_read : read_from_url;
+            intercept_id3(v, buf, buf_size, &ret, id3_read_fn);
         }
 
         return ret;
     }
+    /* Segment read complete (EOF or error). */
+    if (c->abr && v->seg_buf)
+        seg_buf_stop_download(v);
     if (c->http_persistent &&
         seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL)) {
         v->input_read_done = 1;
@@ -1715,6 +2536,7 @@ reload:
     v->cur_seq_no++;
 
     c->cur_seq_no = v->cur_seq_no;
+    c->n_segment_downloads++;
 
     goto restart;
 }
@@ -2016,9 +2838,8 @@ static int hls_close(AVFormatContext *s)
 static int hls_read_header(AVFormatContext *s)
 {
     HLSContext *c = s->priv_data;
-    int ret = 0, i;
+    int ret = 0, i, j, k;
     int64_t highest_cur_seq_no = 0;
-    int64_t read_start_time = av_gettime_relative();
 
     c->ctx                = s;
     c->interrupt_callback = &s->interrupt_callback;
@@ -2027,6 +2848,20 @@ static int hls_read_header(AVFormatContext *s)
     c->first_timestamp = AV_NOPTS_VALUE;
     c->cur_timestamp = AV_NOPTS_VALUE;
     c->master_playlist_parsed = 0;
+
+    /* ABR initialization */
+    c->active_variant = -1;
+    c->bw_estimation = 0;
+    c->bw_slow = 0;
+    c->n_segment_downloads = 0;
+    c->abr_skip_sample = 0;
+    c->abr_up_backoff = 0;
+    c->abr_ban_count = 0;
+    c->abr_banned_bw = 0;
+    c->abr_comfortable = 0;
+    c->total_download_bytes = 0;
+    c->total_download_time = 0;
+    c->abr_need_refresh = 0;
 
     if ((ret = ffio_copy_url_options(s->pb, &c->avio_opts)) < 0)
         return ret;
@@ -2085,6 +2920,9 @@ static int hls_read_header(AVFormatContext *s)
             add_renditions_to_variant(c, var, AVMEDIA_TYPE_VIDEO, var->video_group);
         if (var->subtitles_group[0])
             add_renditions_to_variant(c, var, AVMEDIA_TYPE_SUBTITLE, var->subtitles_group);
+        if (c->abr)
+            av_log(c->ctx, AV_LOG_WARNING, "ABR: variant %d/%d: bw(kbps):%d upbw:%d\n", i, c->n_variants,
+                var->bandwidth / 1000, (var->bandwidth * 3) / (2 * 1000));
     }
 
     /* Create a program for each variant */
@@ -2146,6 +2984,15 @@ static int hls_read_header(AVFormatContext *s)
             return AVERROR(ENOMEM);
         }
 
+        if (c->abr && (pls->n_renditions == 0 || pls->renditions[0]->type == AVMEDIA_TYPE_VIDEO)) {
+            ret = seg_buf_init(pls, c->seg_buf_capacity);
+            if (ret < 0) {
+                av_log(s, AV_LOG_WARNING,
+                       "ABR: failed to init async segment buffer: %s\n",
+                       av_err2str(ret));
+            }
+        }
+
         ffio_init_context(&pls->pb, pls->read_buffer, INITIAL_BUFFER_SIZE, 0, pls,
                           read_data, NULL, NULL);
 
@@ -2167,23 +3014,9 @@ static int hls_read_header(AVFormatContext *s)
             }
             ret = 0;
             /* Reset reading */
-            ff_format_io_close(pls->parent, &pls->input);
-            pls->input = NULL;
-            pls->input_read_done = 0;
-            ff_format_io_close(pls->parent, &pls->input_next);
-            pls->input_next = NULL;
-            pls->input_next_requested = 0;
-            pls->cur_seg_offset = 0;
-            pls->cur_init_section = NULL;
-            /* Reset EOF flag */
-            pls->pb.pub.eof_reached = 0;
-            /* Clear any buffered data */
-            pls->pb.pub.buf_end = pls->pb.pub.buf_ptr = pls->pb.pub.buffer;
-            /* Reset the position */
-            pls->pb.pub.pos = 0;
+            hls_reset_reading(pls);
         }
 
-        av_log(s, AV_LOG_INFO, "start probe: %ld ms\n", (av_gettime_relative() - read_start_time) / 1000);
         /*
          * If encryption scheme is SAMPLE-AES and audio setup information is present in external audio track,
          * use that information to find the media format, otherwise probe input data
@@ -2196,13 +3029,11 @@ static int hls_read_header(AVFormatContext *s)
                 if (in_fmt->raw_codec_id == pls->audio_setup_info.codec_id)
                     break;
         } else {
-            int64_t probe_start_time = av_gettime_relative();
             pls->ctx->probesize = s->probesize > 0 ? s->probesize : 1024 * 4;
             pls->ctx->max_analyze_duration = s->max_analyze_duration > 0 ? s->max_analyze_duration : 4 * AV_TIME_BASE;
             pls->ctx->interrupt_callback = s->interrupt_callback;
             url = av_strdup(pls->segments[0]->url);
             ret = av_probe_input_buffer(&pls->pb.pub, &in_fmt, url, NULL, 0, 0);
-            av_log(s, AV_LOG_WARNING, "Probe size: %ld, duration: %ld, time: %ld ms\n", pls->ctx->probesize, pls->ctx->max_analyze_duration, (av_gettime_relative() - probe_start_time) / 1000);
 
             for (int n = 0; n < pls->n_segments; n++)
                 if (ret >= 0)
@@ -2221,7 +3052,6 @@ static int hls_read_header(AVFormatContext *s)
             }
             av_free(url);
         }
-        av_log(s, AV_LOG_INFO, "end probe: %ld ms\n", (av_gettime_relative() - read_start_time) / 1000);
 
         seg = current_segment(pls);
         if (seg && seg->key_type == KEY_SAMPLE_AES) {
@@ -2304,13 +3134,57 @@ static int hls_read_header(AVFormatContext *s)
     /* current Master Playlist update is not supported */
     c->master_playlist_parsed = 1;
 
+    /* ABR: initialize active variant. Start with the lowest bandwidth variant
+     * and let the ABR algorithm ramp up if bandwidth allows. */
+    if (c->abr && c->n_variants > 1) {
+        /* find non-broken variant with the lowest bandwidth */
+        int best = -1;
+        for (i = 0; i < c->n_variants; i++) {
+            if (c->variants[i]->playlists[0]->broken)
+                continue;
+            if (best < 0 || c->variants[i]->bandwidth < c->variants[best]->bandwidth)
+                best = i;
+        }
+        c->active_variant = best;
+        if (c->active_variant >= 0) {
+            struct variant *active_var = c->variants[c->active_variant];
+            /* deactivate playlists of all non-active variants */
+            for (i = 0; i < c->n_variants; i++) {
+                struct variant *var;
+                struct playlist *pls;
+                int shared;
+
+                if (i == c->active_variant)
+                    continue;
+                var = c->variants[i];
+                for (j = 0; j < var->n_playlists; j++) {
+                    pls = var->playlists[j];
+                    /* check if this playlist is shared with the active variant */
+                    shared = 0;
+                    for (k = 0; k < active_var->n_playlists; k++) {
+                        if (active_var->playlists[k] == pls) {
+                            shared = 1;
+                            break;
+                        }
+                    }
+                    if (!shared) {
+                        pls->needed = 0;
+                        hls_reset_reading(pls);
+                    }
+                }
+            }
+            av_log(s, AV_LOG_WARNING, "ABR: initialized with variant %d (bandwidth: %d kbps)\n",
+                   c->active_variant, active_var->bandwidth / 1000);
+        }
+    }
+
     return 0;
 }
 
 static int recheck_discard_flags(AVFormatContext *s, int first)
 {
     HLSContext *c = s->priv_data;
-    int i, changed = 0;
+    int i, j, changed = 0;
     int cur_needed;
 
     /* Check if any new streams are needed */
@@ -2322,11 +3196,35 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
         if (pls->broken) {
             continue;
         }
+
+        /* In ABR mode, only the active variant's playlists should be managed.
+         * Skip playlists that don't belong to the active variant. */
+        if (c->abr && c->active_variant >= 0 && c->active_variant < c->n_variants) {
+            int in_active = 0;
+            struct variant *active_var = c->variants[c->active_variant];
+            for (j = 0; j < active_var->n_playlists; j++) {
+                if (active_var->playlists[j] == pls) {
+                    in_active = 1;
+                    break;
+                }
+            }
+            if (!in_active && !pls->needed)
+                continue;
+            if (in_active && !pls->needed)
+                cur_needed = 1;
+        }
+
         if (cur_needed && !pls->needed) {
             pls->needed = 1;
             changed = 1;
             pls->cur_seq_no = select_cur_seq_no(c, pls);
             pls->pb.pub.eof_reached = 0;
+            if (c->abr) {
+                pls->pb.pub.buf_end = pls->pb.pub.buf_ptr = pls->pb.pub.buffer;
+                pls->pb.pub.pos = 0;
+                pls->init_sec_buf_read_offset = 0;
+                ff_read_frame_flush(pls->ctx);
+            }
             if (c->cur_timestamp != AV_NOPTS_VALUE) {
                 /* catch up */
                 pls->seek_timestamp = c->cur_timestamp;
@@ -2335,6 +3233,7 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
             }
             av_log(s, AV_LOG_INFO, "Now receiving playlist %d, segment %"PRId64"\n", i, pls->cur_seq_no);
         } else if (first && !cur_needed && pls->needed) {
+            seg_buf_stop_download(pls);
             ff_format_io_close(pls->parent, &pls->input);
             pls->input_read_done = 0;
             ff_format_io_close(pls->parent, &pls->input_next);
@@ -2410,10 +3309,13 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                 if (pls->ctx->event_flags & AVFMT_EVENT_FLAG_STREAMINFO_UPDATED)
                     s->event_flags |= AVFMT_EVENT_FLAG_STREAMINFO_UPDATED;
                 if (ret < 0) {
-                    if (!avio_feof(&pls->pb.pub) && ret != AVERROR_EOF)
+                    if (!avio_feof(&pls->pb.pub) && ret != AVERROR_EOF) {
+                        av_log(NULL, AV_LOG_INFO, "  read %d:%d error:%s \n", i, pls->pkt->stream_index, av_err2str(ret));
                         return ret;
+                    }
                     break;
                 } else {
+                    // av_log(NULL, AV_LOG_INFO, "  read %d:%d dts:%ld \n", i, pls->pkt->stream_index, pls->pkt->dts);
                     /* stream_index check prevents matching picture attachments etc. */
                     if (pls->is_id3_timestamped && pls->pkt->stream_index == 0) {
                         /* audio elementary streams are id3 timestamped */
@@ -2540,6 +3442,18 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
         av_packet_move_ref(pkt, pls->pkt);
         pkt->stream_index = st->index;
 
+        /* When the stream's extradata has been updated (e.g. after ABR variant
+         * switch in fmp4 where SPS/PPS is only in the init segment), attach
+         * AV_PKT_DATA_NEW_EXTRADATA side data so the decoder reinitializes
+         * with the new parameters. need_context_update is cleared by the
+         * main av_read_frame after this, so this fires only once per switch. */
+        if (ffstream(st)->need_context_update && st->codecpar->extradata_size) {
+            uint8_t *side = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA,
+                                                    st->codecpar->extradata_size);
+            if (side)
+                memcpy(side, st->codecpar->extradata, st->codecpar->extradata_size);
+        }
+
         if (pkt->dts != AV_NOPTS_VALUE)
             c->cur_timestamp = av_rescale_q(pkt->dts,
                                             ist->time_base,
@@ -2616,6 +3530,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
         /* Reset reading */
         struct playlist *pls = c->playlists[i];
         AVIOContext *const pb = &pls->pb.pub;
+        seg_buf_stop_download(pls);
         ff_format_io_close(pls->parent, &pls->input);
         pls->input_read_done = 0;
         ff_format_io_close(pls->parent, &pls->input_next);
@@ -2702,6 +3617,10 @@ static const AVOption hls_options[] = {
         OFFSET(seg_format_opts), AV_OPT_TYPE_DICT, {.str = NULL}, 0, 0, FLAGS},
     {"hls_key_uri", "Set options override the value of EXT-X-KEY",
         OFFSET(hls_key_uri), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
+    {"abr", "enable adaptive bitrate streaming, auto switch between variants",
+        OFFSET(abr), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
+    {"abr_seg_buf_size", "ABR async segment buffer capacity in bytes (0=disabled)",
+        OFFSET(seg_buf_capacity), AV_OPT_TYPE_INT64, {.i64 = ABR_SEG_BUF_CAPACITY}, 0, INT_MAX, FLAGS},
     {NULL}
 };
 
