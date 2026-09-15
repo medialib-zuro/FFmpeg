@@ -1385,7 +1385,6 @@ static void do_exit(VideoState *is)
 static void sigterm_handler(int sig)
 {
     (void)sig;
-    av_log(NULL, AV_LOG_INFO, "received signal:%d \n", sig);
     do_exit(global_vs);
 }
 
@@ -1394,9 +1393,12 @@ static BOOL WINAPI CtrlHandler(DWORD fdwCtrlType)
 {
     switch (fdwCtrlType) {
     case CTRL_C_EVENT:
-    case CTRL_BREAK_EVENT:
-        // sigterm_handler(SIGINT);
+    case CTRL_BREAK_EVENT: {
+        SDL_Event event;
+        event.type = FF_QUIT_EVENT;
+        SDL_PushEvent(&event);
         return TRUE;
+    }
     default:
         return FALSE;
     }

@@ -449,6 +449,7 @@ static int brt_read_close(AVFormatContext *s)
 {
     BrtContext *brt = s->priv_data;
 
+    brt->exit = 1;
     remove_brt_connect(brt->connectid);
 
     for (int i = 0; i < brt->n_tracks; i++)
@@ -525,6 +526,8 @@ static int brt_read_header(AVFormatContext *s)
     while (1)
     {
         int n_inited = 0;
+        if (ff_check_interrupt(&s->interrupt_callback))
+            break;
         if (brt->timeout > 0 && av_gettime_relative() > start_time + brt->timeout)
         {
             av_log(s, AV_LOG_ERROR, "%s init timeout\n", brt->uri);
