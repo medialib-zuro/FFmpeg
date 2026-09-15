@@ -1,3 +1,4 @@
+#include "config.h"
 #include "avformat.h"
 #include "internal.h"
 #include "url.h"
@@ -7,13 +8,6 @@
 #include "libavutil/log.h"
 #include "libavutil/opt.h"
 #include "libavutil/time.h"
-
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#include <pthread.h>
-#include <unistd.h>
-
-#include "brt_capi.h"
 
 typedef struct BrtProtocolContext
 {

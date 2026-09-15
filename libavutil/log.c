@@ -312,8 +312,8 @@ static void format_line(void *avcl, int level, const char *fmt, va_list vl,
                 if(type) type[0] = get_category(parent);
             }
         }
-        av_bprintf(part+1, "[%ld][%s @ %p] ",
-                 av_gettime()/1000, avc->item_name(avcl), avcl);
+        av_bprintf(part+1, "[%lld][%s @ %p] ",
+                 (av_gettime()/1000), avc->item_name(avcl), avcl);
         if(type) type[1] = get_category(avcl);
     }
 

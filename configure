@@ -3617,6 +3617,7 @@ librtmpte_protocol_deps="librtmp"
 libsmbclient_protocol_deps="libsmbclient gplv3"
 libsrt_protocol_deps="libsrt"
 libsrt_protocol_select="network"
+brt_protocol_deps=""
 libbrt_protocol_deps="libbrt"
 libbrt_protocol_select="network"
 libssh_protocol_deps="libssh"
@@ -6335,6 +6336,8 @@ check_headers sys/resource.h
 check_headers sys/select.h
 check_headers sys/time.h
 check_headers sys/un.h
+check_headers sys/epoll.h
+check_headers sys/prctl.h
 check_headers termios.h
 check_headers unistd.h
 check_headers valgrind/valgrind.h

@@ -30,6 +30,9 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
+#if HAVE_SETCONSOLECTRLHANDLER
+#include <windows.h>
+#endif
 
 #include "libavutil/avstring.h"
 #include "libavutil/channel_layout.h"
@@ -482,8 +485,7 @@ static int packet_queue_put(PacketQueue *q, AVPacket *pkt)
     AVPacket *pkt1;
     int ret;
 
-    if (pkt->opaque)
-    {
+    if (pkt->opaque) {
         BrtTimeInfo *info = (BrtTimeInfo *)pkt->opaque;
         int64_t now_ms = av_gettime() / 1000;
         q->latency_read = now_ms - info->timestamp + info->timegap;
@@ -1382,9 +1384,24 @@ static void do_exit(VideoState *is)
 
 static void sigterm_handler(int sig)
 {
-    // exit(123);
+    (void)sig;
+    av_log(NULL, AV_LOG_INFO, "received signal:%d \n", sig);
     do_exit(global_vs);
 }
+
+#if HAVE_SETCONSOLECTRLHANDLER
+static BOOL WINAPI CtrlHandler(DWORD fdwCtrlType)
+{
+    switch (fdwCtrlType) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+        // sigterm_handler(SIGINT);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+#endif
 
 static void set_default_window_size(int width, int height, AVRational sar)
 {
@@ -1776,7 +1793,7 @@ display:
                         int64_t stall_time = now - is->stall_start_time;
                         is->total_stall_time += stall_time;
                         is->is_stalling = 0;
-                        av_log(is->ic, AV_LOG_WARNING, "freeze count %d: %ld ms \n", is->stall_count, stall_time / 1000);
+                        av_log(is->ic, AV_LOG_WARNING, "freeze count %d: %lld ms \n", is->stall_count, stall_time / 1000);
                     }
                 }
             }
@@ -1827,7 +1844,7 @@ display:
 
             av_bprint_init(&buf, 0, AV_BPRINT_SIZE_AUTOMATIC);
             av_bprintf(&buf,
-                      "%7.2f %s:%7.3f fd=%4d d=%5ld/%5ld/%5ld/%5ld/%5ldMS aq=%4d/%5dKB vq=%4d/%5dKB sq=%5dB fz=%d/%0.3fs pr=%d f=%"PRId64"/%"PRId64"   \r",
+                      "%7.2f %s:%7.3f fd=%4d d=%5lld/%5lld/%5lld/%5lld/%5lldMS aq=%4d/%5dKB vq=%4d/%5dKB sq=%5dB fz=%d/%0.3fs pr=%d f=%"PRId64"/%"PRId64"   \r",
                       get_master_clock(is),
                       (is->audio_st && is->video_st) ? "A-V" : (is->video_st ? "M-V" : (is->audio_st ? "M-A" : "   ")),
                       av_diff,
@@ -1908,7 +1925,7 @@ static int get_video_frame(VideoState *is, AVFrame *frame)
             {
                 char delay_msg[1024] = {0};
                 for (int i = 0; i < FFP_DELAY_COUNT; i++) {
-                    sprintf(delay_msg + strlen(delay_msg), "%ld ", is->startup_delays[i]);
+                    sprintf(delay_msg + strlen(delay_msg), "%lld ", is->startup_delays[i]);
                 }
                 av_log(is->ic, AV_LOG_WARNING, "startup delays: %s\n", delay_msg);
             }
@@ -3926,6 +3943,10 @@ int main(int argc, char **argv)
         av_log(NULL, AV_LOG_FATAL, "(Did you set the DISPLAY variable?)\n");
         exit(1);
     }
+
+#if HAVE_SETCONSOLECTRLHANDLER
+    SetConsoleCtrlHandler((PHANDLER_ROUTINE) CtrlHandler, TRUE);
+#endif
 
     SDL_EventState(SDL_SYSWMEVENT, SDL_IGNORE);
     SDL_EventState(SDL_USEREVENT, SDL_IGNORE);

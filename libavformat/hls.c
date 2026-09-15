@@ -27,6 +27,7 @@
  * https://www.rfc-editor.org/rfc/rfc8216.txt
  */
 
+#include "config.h"
 #include "config_components.h"
 
 #include "libavformat/http.h"
@@ -46,7 +47,9 @@
 
 #include "hls_sample_encryption.h"
 #include "libavutil/thread.h"
+#ifndef _WIN32
 #include <sys/prctl.h>
+#endif
 
 #define INITIAL_BUFFER_SIZE 32768
 #define ABR_SEG_BUF_CAPACITY 2*1024*1024
@@ -2063,7 +2066,9 @@ static void *seg_buf_download_thread(void *arg)
 
     {
         snprintf(thread_name, sizeof(thread_name), "hls-dl:%d", v->index);
+#ifndef _WIN32
         prctl(PR_SET_NAME, thread_name);
+#endif
     }
 
     ictx.pls = v;
