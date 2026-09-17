@@ -693,4 +693,10 @@ void av_max_alloc(size_t max);
  * @}
  */
 
+typedef void (*AV_MALLOC_CB)(void*, size_t);
+typedef void (*AV_FREE_CB)(void*);
+
+void av_set_malloc_cb(AV_MALLOC_CB av_malloc_cb);
+void av_set_free_cb(AV_FREE_CB av_free_cb);
+
 #endif /* AVUTIL_MEM_H */

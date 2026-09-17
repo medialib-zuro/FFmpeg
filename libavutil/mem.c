@@ -70,6 +70,18 @@ void  free(void *ptr);
  * Note that this will cost performance. */
 
 static atomic_size_t max_alloc_size = ATOMIC_VAR_INIT(INT_MAX);
+static AV_MALLOC_CB s_av_malloc_cb = NULL;
+static AV_FREE_CB s_av_free_cb = NULL;
+
+void av_set_malloc_cb(AV_MALLOC_CB av_malloc_cb)
+{
+    s_av_malloc_cb = av_malloc_cb;
+}
+
+void av_set_free_cb(AV_FREE_CB av_free_cb)
+{
+    s_av_free_cb = av_free_cb;
+}
 
 void av_max_alloc(size_t max){
     atomic_store_explicit(&max_alloc_size, max, memory_order_relaxed);
@@ -147,25 +159,33 @@ void *av_malloc(size_t size)
     if (ptr)
         memset(ptr, FF_MEMORY_POISON, size);
 #endif
+    if (ptr && s_av_malloc_cb)
+        s_av_malloc_cb(ptr, size);
     return ptr;
 }
 
 void *av_realloc(void *ptr, size_t size)
 {
-    void *ret;
+    void *new_ptr = NULL;
     if (size > atomic_load_explicit(&max_alloc_size, memory_order_relaxed))
         return NULL;
 
 #if HAVE_ALIGNED_MALLOC
-    ret = _aligned_realloc(ptr, size + !size, ALIGN);
+    new_ptr = _aligned_realloc(ptr, size + !size, ALIGN);
 #else
-    ret = realloc(ptr, size + !size);
+    new_ptr = realloc(ptr, size + !size);
 #endif
 #if CONFIG_MEMORY_POISONING
-    if (ret && !ptr)
-        memset(ret, FF_MEMORY_POISON, size);
+    if (new_ptr && !ptr)
+        memset(new_ptr, FF_MEMORY_POISON, size);
 #endif
-    return ret;
+    if (new_ptr) {
+        if (ptr && new_ptr != ptr && s_av_free_cb)
+            s_av_free_cb(ptr);
+        if (s_av_malloc_cb)
+            s_av_malloc_cb(new_ptr, size);
+    }
+    return new_ptr;
 }
 
 void *av_realloc_f(void *ptr, size_t nelem, size_t elsize)
@@ -245,6 +265,8 @@ int av_reallocp_array(void *ptr, size_t nmemb, size_t size)
 
 void av_free(void *ptr)
 {
+    if (ptr && s_av_free_cb)
+        s_av_free_cb(ptr);
 #if HAVE_ALIGNED_MALLOC
     _aligned_free(ptr);
 #else
