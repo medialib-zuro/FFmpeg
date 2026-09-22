@@ -293,6 +293,11 @@ typedef struct HLSContext {
     int auto_skip_segment;
 } HLSContext;
 
+static int nested_io_open(AVFormatContext *s, AVIOContext **pb, const char *url,
+                           int flags, AVDictionary **opts);
+static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
+                                             AVStream *ist);
+
 static void free_segment_dynarray(struct segment **segments, int n_segments)
 {
     int i;
@@ -1542,6 +1547,81 @@ cleanup:
     return ret;
 }
 
+static int hls_probe_read_init_data(void *opaque, uint8_t *buf, int buf_size)
+{
+    int n;
+    unsigned int remain;
+    struct playlist *pls = (struct playlist *)opaque;
+
+    if (pls->init_sec_buf_read_offset >= pls->init_sec_data_len)
+        return AVERROR_EOF;
+
+    remain = pls->init_sec_data_len - pls->init_sec_buf_read_offset;
+    n = (int)(remain < (size_t)buf_size ? remain : (size_t)buf_size);
+    memcpy(buf, pls->init_sec_buf + pls->init_sec_buf_read_offset, (size_t)n);
+    pls->init_sec_buf_read_offset += (size_t)n;
+    return n;
+}
+
+static int hls_probe_new_init_buffer(struct playlist *pls)
+{
+    AVFormatContext *fmt = NULL;
+    AVIOContext *pb = NULL;
+    unsigned char *io_buf = NULL;
+    AVInputFormat *iformat = NULL;
+    int ret = 0;
+
+    const int io_buf_size = 1024;
+    io_buf = av_malloc((size_t)io_buf_size);
+    if (!io_buf)
+        return AVERROR(ENOMEM);
+
+    pb = avio_alloc_context(io_buf, io_buf_size, /*write_flag=*/0, pls,
+                            hls_probe_read_init_data, NULL, NULL);
+    if (!pb) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    fmt = avformat_alloc_context();
+    if (!fmt) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    fmt->pb = pb;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+    ret = avformat_open_input(&fmt, NULL, iformat, NULL);
+    if (ret < 0) {
+        goto fail;
+    }
+
+    ret = avformat_find_stream_info(fmt, NULL);
+    if (ret < 0) {
+        goto fail;
+    }
+    if (fmt->nb_streams == 1) {
+        ret = set_stream_info_from_input_stream(pls->main_streams[0], pls, fmt->streams[0]);
+        if (ret < 0) {
+            av_log(pls->parent, AV_LOG_WARNING,
+                "Failed update stream info in playlist %d\n",
+                pls->index);
+            return ret;
+        }
+    }
+
+fail:
+    if (fmt)
+        avformat_close_input(&fmt);
+    if (pb) {
+        av_freep(&pb->buffer);
+        avio_context_free(&pb);
+    } else if (io_buf) {
+        av_free(io_buf);
+    }
+    return ret;
+}
+
 static int update_init_section(struct playlist *pls, struct segment *seg)
 {
     static const int max_init_section_size = 1024*1024;
@@ -1599,6 +1679,18 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
     /* spec says audio elementary streams do not have media initialization
      * sections, so there should be no ID3 timestamps */
     pls->is_id3_timestamped = 0;
+
+    if (pls->n_main_streams == 1) {
+        // notify stream's extradata has been updated.
+        ret = hls_probe_new_init_buffer(pls);
+        if (ret < 0) {
+            av_log(pls->parent, AV_LOG_WARNING,
+                "Failed to probe initialization section in playlist %d\n",
+                pls->index);
+            return ret;
+        }
+        pls->init_sec_buf_read_offset = pls->init_sec_data_len;
+    }
 
     return 0;
 }
@@ -1809,11 +1901,6 @@ static int select_abr_variant(HLSContext *c)
 
     return up < 0 ? c->active_variant : up;
 }
-
-static int nested_io_open(AVFormatContext *s, AVIOContext **pb, const char *url,
-                           int flags, AVDictionary **opts);
-static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
-                                             AVStream *ist);
 
 static int activate_variant(HLSContext *c, int var_idx)
 {
