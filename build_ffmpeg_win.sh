@@ -66,129 +66,113 @@ if [ "$BUILD_MODE" = "relink" ]; then
 
     echo "[INFO] Running make ($JOBS parallel jobs)..."
     make -j"$JOBS"
+else
+    # Step 1: Install dependencies
+    echo "========================================"
+    echo "  Step 1: Install build dependencies"
+    echo "========================================"
 
-    echo "[INFO] Relink complete!"
+    echo "[INFO] Installing MSYS packages..."
+    pacman -S --noconfirm --needed make diffutils 2>&1 | grep -v "is up to date" || true
+
+    echo "[INFO] Installing MinGW-w64 toolchain and SDL2..."
+    pacman -S --noconfirm --needed \
+        mingw-w64-x86_64-gcc \
+        mingw-w64-x86_64-make \
+        mingw-w64-x86_64-pkgconf \
+        mingw-w64-x86_64-SDL2 \
+        mingw-w64-x86_64-nasm \
+        mingw-w64-x86_64-yasm \
+        mingw-w64-x86_64-zlib \
+        2>&1 | grep -v "is up to date" || true
+
+    echo "[INFO] Verifying build tools..."
+    echo "  GCC:   $(gcc --version 2>&1 | head -1)"
+    echo "  Make:  $(make --version 2>&1 | head -1)"
+    echo "  NASM:  $(nasm --version 2>&1)"
+    echo "  SDL2:  $(pkg-config --modversion sdl2 2>&1)"
     echo ""
 
-    mkdir -p "$OUTPUT_DIR"
-    FOUND=0
-    for exe in ffmpeg.exe ffplay.exe ffprobe.exe; do
-        if [ -f "$SOURCE_DIR/$exe" ]; then
-            cp "$SOURCE_DIR/$exe" "$OUTPUT_DIR/$exe"
-            SIZE=$(du -m "$OUTPUT_DIR/$exe" 2>/dev/null | cut -f1)
-            echo "[INFO] Copied: $exe (${SIZE} MB)"
-            FOUND=$((FOUND + 1))
-        else
-            echo "[WARN] Not found: $exe"
-        fi
-    done
-
+    echo "[INFO] Checking libbrt..."
+    if pkg-config --exists libbrt 2>/dev/null; then
+        echo "  libbrt: $(pkg-config --modversion libbrt 2>&1) [OK]"
+        ENABLE_LIBBRT="--enable-libbrt"
+    else
+        echo "  libbrt: not found [SKIP]"
+        ENABLE_LIBBRT=""
+    fi
     echo ""
-    echo "Relinked: $FOUND executables"
-    exit 0
+
+    # Step 2: Configure
+    echo "========================================"
+    echo "  Step 2: Configure FFmpeg"
+    echo "========================================"
+
+    cd "$SOURCE_DIR"
+
+    if [ "$STATIC_BUILD" = "1" ]; then
+        echo "[INFO] Static build mode - producing standalone .exe files"
+        ./configure \
+            --prefix="$OUTPUT_DIR" \
+            --enable-gpl \
+            --enable-version3 \
+            --enable-nonfree \
+            --enable-ffplay \
+            --enable-ffmpeg \
+            --enable-ffprobe \
+            --enable-sdl2 \
+            $ENABLE_LIBBRT \
+            --arch=x86_64 \
+            --target-os=mingw64 \
+            --enable-w32threads \
+            --disable-doc \
+            --disable-shared \
+            --enable-static \
+            --enable-debug \
+            --disable-optimizations \
+            --disable-stripping \
+            --extra-cflags='-fPIC -g -O0' \
+            --pkg-config-flags="--static" \
+            --extra-ldflags='-static' \
+            --extra-libs='-lmingw32 -lsetupapi -lole32 -loleaut32 -luuid -ladvapi32 -lshell32 -lwinmm -limm32 -ldinput8 -ldxguid -lversion -lcfgmgr32 -lpsapi -luser32 -lgdi32 -lcomdlg32 -lws2_32 -lsecur32 -lbcrypt -lshlwapi -lstrmiids -lkernel32 -lntdll'
+    else
+        echo "[INFO] Shared build mode - .exe files require DLLs"
+        ./configure \
+            --prefix="$OUTPUT_DIR" \
+            --enable-gpl \
+            --enable-version3 \
+            --enable-nonfree \
+            --enable-ffplay \
+            --enable-ffmpeg \
+            --enable-ffprobe \
+            --enable-sdl2 \
+            $ENABLE_LIBBRT \
+            --arch=x86_64 \
+            --target-os=mingw64 \
+            --enable-w32threads \
+            --disable-doc \
+            --disable-static \
+            --enable-shared \
+            --enable-debug \
+            --disable-optimizations \
+            --disable-stripping \
+            --extra-cflags='-fPIC -g -O0'
+    fi
+
+    echo "[INFO] Configure complete!"
+
+    if grep -q "^CONFIG_FFPLAY=1\|^CONFIG_FFPLAY=yes" ffbuild/config.mak 2>/dev/null; then
+        echo "[INFO] CONFIG_FFPLAY enabled - ffplay will be built!"
+    else
+        echo "[WARN] CONFIG_FFPLAY not enabled! SDL2 may not be detected."
+    fi
+
+    if grep -q "^CONFIG_SDL2=1\|^CONFIG_SDL2=yes" ffbuild/config.mak 2>/dev/null; then
+        echo "[INFO] CONFIG_SDL2 enabled - SDL2 detected!"
+    else
+        echo "[WARN] CONFIG_SDL2 not enabled!"
+    fi
 fi
-
-# Step 1: Install dependencies
-echo "========================================"
-echo "  Step 1: Install build dependencies"
-echo "========================================"
-
-echo "[INFO] Installing MSYS packages..."
-pacman -S --noconfirm --needed make diffutils 2>&1 | grep -v "is up to date" || true
-
-echo "[INFO] Installing MinGW-w64 toolchain and SDL2..."
-pacman -S --noconfirm --needed \
-    mingw-w64-x86_64-gcc \
-    mingw-w64-x86_64-make \
-    mingw-w64-x86_64-pkgconf \
-    mingw-w64-x86_64-SDL2 \
-    mingw-w64-x86_64-nasm \
-    mingw-w64-x86_64-yasm \
-    mingw-w64-x86_64-zlib \
-    2>&1 | grep -v "is up to date" || true
-
-echo "[INFO] Verifying build tools..."
-echo "  GCC:   $(gcc --version 2>&1 | head -1)"
-echo "  Make:  $(make --version 2>&1 | head -1)"
-echo "  NASM:  $(nasm --version 2>&1)"
-echo "  SDL2:  $(pkg-config --modversion sdl2 2>&1)"
-echo ""
-
-echo "[INFO] Checking libbrt..."
-if pkg-config --exists libbrt 2>/dev/null; then
-    echo "  libbrt: $(pkg-config --modversion libbrt 2>&1) [OK]"
-    ENABLE_LIBBRT="--enable-libbrt"
-else
-    echo "  libbrt: not found [SKIP]"
-    ENABLE_LIBBRT=""
-fi
-echo ""
-
-# Step 2: Configure
-echo "========================================"
-echo "  Step 2: Configure FFmpeg"
-echo "========================================"
-
-cd "$SOURCE_DIR"
-
-if [ "$STATIC_BUILD" = "1" ]; then
-    echo "[INFO] Static build mode - producing standalone .exe files"
-    ./configure \
-        --prefix="$OUTPUT_DIR" \
-        --enable-gpl \
-        --enable-version3 \
-        --enable-nonfree \
-        --enable-ffplay \
-        --enable-ffmpeg \
-        --enable-ffprobe \
-        --enable-sdl2 \
-        $ENABLE_LIBBRT \
-        --arch=x86_64 \
-        --target-os=mingw64 \
-        --enable-w32threads \
-        --disable-doc \
-        --disable-shared \
-        --enable-static \
-        --pkg-config-flags="--static" \
-        --extra-cflags='-O2' \
-        --extra-ldflags='-static' \
-        --extra-libs='-lmingw32 -lsetupapi -lole32 -loleaut32 -luuid -ladvapi32 -lshell32 -lwinmm -limm32 -ldinput8 -ldxguid -lversion -lcfgmgr32 -lpsapi -luser32 -lgdi32 -lcomdlg32 -lws2_32 -lsecur32 -lbcrypt -lshlwapi -lstrmiids -lkernel32 -lntdll'
-else
-    echo "[INFO] Shared build mode - .exe files require DLLs"
-    ./configure \
-        --prefix="$OUTPUT_DIR" \
-        --enable-gpl \
-        --enable-version3 \
-        --enable-nonfree \
-        --enable-ffplay \
-        --enable-ffmpeg \
-        --enable-ffprobe \
-        --enable-sdl2 \
-        $ENABLE_LIBBRT \
-        --arch=x86_64 \
-        --target-os=mingw64 \
-        --enable-w32threads \
-        --disable-doc \
-        --disable-static \
-        --enable-shared \
-        --extra-cflags='-O2'
-fi
-
-echo "[INFO] Configure complete!"
-
-if grep -q "^CONFIG_FFPLAY=1\|^CONFIG_FFPLAY=yes" ffbuild/config.mak 2>/dev/null; then
-    echo "[INFO] CONFIG_FFPLAY enabled - ffplay will be built!"
-else
-    echo "[WARN] CONFIG_FFPLAY not enabled! SDL2 may not be detected."
-fi
-
-if grep -q "^CONFIG_SDL2=1\|^CONFIG_SDL2=yes" ffbuild/config.mak 2>/dev/null; then
-    echo "[INFO] CONFIG_SDL2 enabled - SDL2 detected!"
-else
-    echo "[WARN] CONFIG_SDL2 not enabled!"
-fi
-
-echo ""
 
 # Step 3: Build
 echo "========================================"
@@ -205,9 +189,22 @@ echo "========================================"
 echo "  Step 4: Install FFmpeg"
 echo "========================================"
 
+mkdir -p "$OUTPUT_DIR"
 make install
 
 echo "[INFO] Install complete!"
+echo ""
+
+echo "[INFO] Copying executables to C:\Windows\System32..."
+SYSTEM32_DIR="/c/Windows/System32"
+for exe in ffmpeg.exe ffplay.exe ffprobe.exe; do
+    if [ -f "$SOURCE_DIR/$exe" ]; then
+        cp "$SOURCE_DIR/$exe" "$SYSTEM32_DIR/$exe"
+        echo "  Copied: $exe -> $SYSTEM32_DIR/$exe"
+    else
+        echo "[WARN] Not found: $exe, skip copying to System32"
+    fi
+done
 echo ""
 
 # Step 5: Collect outputs
@@ -215,17 +212,13 @@ echo "========================================"
 echo "  Step 5: Collect build artifacts"
 echo "========================================"
 
-mkdir -p "$OUTPUT_DIR"
 
 FOUND=0
 for exe in ffmpeg.exe ffplay.exe ffprobe.exe; do
     if [ -f "$SOURCE_DIR/$exe" ]; then
-        cp "$SOURCE_DIR/$exe" "$OUTPUT_DIR/$exe"
-        SIZE=$(du -m "$OUTPUT_DIR/$exe" 2>/dev/null | cut -f1)
-        echo "[INFO] Copied: $exe (${SIZE} MB)"
         FOUND=$((FOUND + 1))
     else
-        echo "[WARN] Not found: $exe"
+        echo "No $exe found. Check build logs."
     fi
 done
 
@@ -260,34 +253,22 @@ if [ "$STATIC_BUILD" = "1" ]; then
             ALL_DLLS=$(objdump -p "$OUTPUT_DIR/$exe" 2>/dev/null | grep "DLL Name" | sed 's/.*DLL Name: *//')
             THIRD_PARTY=$(echo "$ALL_DLLS" | grep -ivE "^($SYSTEM_DLLS)$" || true)
             DLL_COUNT=$(echo "$ALL_DLLS" | wc -l | tr -d ' ')
+            SIZE=$(du -m "$OUTPUT_DIR/$exe" 2>/dev/null | cut -f1)
             if [ -z "$THIRD_PARTY" ]; then
                 THIRD_COUNT=0
             else
                 THIRD_COUNT=$(echo "$THIRD_PARTY" | wc -l | tr -d ' ')
             fi
             if [ "$THIRD_COUNT" -eq 0 ]; then
-                echo "  $exe: STATIC OK ($DLL_COUNT system DLLs, 0 third-party DLLs)"
+                echo "  $exe (${SIZE} MB): STATIC OK ($DLL_COUNT system DLLs, 0 third-party DLLs)"
             else
-                echo "  $exe: NOT FULLY STATIC ($DLL_COUNT system + $THIRD_COUNT third-party DLLs)"
+                echo "  $exe (${SIZE} MB): NOT FULLY STATIC ($DLL_COUNT system + $THIRD_COUNT third-party DLLs)"
                 echo "    Third-party: $THIRD_PARTY"
             fi
         fi
     done
 else
     echo "  Build type: shared (.exe + DLLs)"
-fi
-echo ""
-
-if [ $FOUND -gt 0 ]; then
-    echo "Successfully built:"
-    for exe in ffmpeg.exe ffplay.exe ffprobe.exe; do
-        if [ -f "$OUTPUT_DIR/$exe" ]; then
-            SIZE=$(du -m "$OUTPUT_DIR/$exe" 2>/dev/null | cut -f1)
-            echo "  $exe (${SIZE} MB)"
-        fi
-    done
-else
-    echo "No executables found. Check build logs."
 fi
 
 echo ""
