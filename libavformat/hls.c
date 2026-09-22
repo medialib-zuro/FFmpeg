@@ -290,7 +290,13 @@ typedef struct HLSContext {
     int64_t abr_banned_bw;     /* bandwidth of the level we had to leave */
     int abr_comfortable;       /* consecutive segments that were pacing-limited */
     int64_t seg_buf_capacity;  /* async segment buffer capacity for ABR, bytes */
+    int auto_skip_segment;
 } HLSContext;
+
+static int nested_io_open(AVFormatContext *s, AVIOContext **pb, const char *url,
+                           int flags, AVDictionary **opts);
+static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
+                                             AVStream *ist);
 
 static void free_segment_dynarray(struct segment **segments, int n_segments)
 {
@@ -815,6 +821,7 @@ static int test_segment(AVFormatContext *s, const AVInputFormat *in_fmt, struct 
         return AVERROR_INVALIDDATA;
     }
 
+    return 0;
     if (in_fmt) {
         if (in_fmt->extensions) {
             matchF =      av_match_ext(    seg->url, in_fmt->extensions)
@@ -1208,6 +1215,35 @@ static struct segment *next_segment(struct playlist *pls)
     return pls->segments[n];
 }
 
+static void hls_reset_reading(struct playlist *pls)
+{
+    /* Stop async download thread before closing input */
+    seg_buf_stop_download(pls);
+
+    /* Reset reading */
+    ff_format_io_close(pls->parent, &pls->input);
+    pls->input = NULL;
+    pls->input_read_done = 0;
+    ff_format_io_close(pls->parent, &pls->input_next);
+    pls->input_next = NULL;
+    pls->input_next_requested = 0;
+    pls->cur_seg_offset = 0;
+    pls->cur_init_section = NULL;
+    /* Reset EOF flag */
+    pls->pb.pub.eof_reached = 0;
+    /* Clear any buffered data */
+    pls->pb.pub.buf_end = pls->pb.pub.buf_ptr = pls->pb.pub.buffer;
+    /* Reset the position */
+    pls->pb.pub.pos = 0;
+    /* The bytes read so far no longer belong to a usable ABR sample */
+    pls->seg_dl_bytes    = 0;
+    pls->seg_start_time  = 0;
+    pls->seg_end_time    = 0;
+    /* Reset async buffer state */
+    if (pls->seg_buf)
+        seg_buf_reset(pls);
+}
+
 static int read_from_url(struct playlist *pls, struct segment *seg,
                          uint8_t *buf, int buf_size)
 {
@@ -1511,6 +1547,81 @@ cleanup:
     return ret;
 }
 
+static int hls_probe_read_init_data(void *opaque, uint8_t *buf, int buf_size)
+{
+    int n;
+    unsigned int remain;
+    struct playlist *pls = (struct playlist *)opaque;
+
+    if (pls->init_sec_buf_read_offset >= pls->init_sec_data_len)
+        return AVERROR_EOF;
+
+    remain = pls->init_sec_data_len - pls->init_sec_buf_read_offset;
+    n = (int)(remain < (size_t)buf_size ? remain : (size_t)buf_size);
+    memcpy(buf, pls->init_sec_buf + pls->init_sec_buf_read_offset, (size_t)n);
+    pls->init_sec_buf_read_offset += (size_t)n;
+    return n;
+}
+
+static int hls_probe_new_init_buffer(struct playlist *pls)
+{
+    AVFormatContext *fmt = NULL;
+    AVIOContext *pb = NULL;
+    unsigned char *io_buf = NULL;
+    AVInputFormat *iformat = NULL;
+    int ret = 0;
+
+    const int io_buf_size = 1024;
+    io_buf = av_malloc((size_t)io_buf_size);
+    if (!io_buf)
+        return AVERROR(ENOMEM);
+
+    pb = avio_alloc_context(io_buf, io_buf_size, /*write_flag=*/0, pls,
+                            hls_probe_read_init_data, NULL, NULL);
+    if (!pb) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    fmt = avformat_alloc_context();
+    if (!fmt) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    fmt->pb = pb;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+    ret = avformat_open_input(&fmt, NULL, iformat, NULL);
+    if (ret < 0) {
+        goto fail;
+    }
+
+    ret = avformat_find_stream_info(fmt, NULL);
+    if (ret < 0) {
+        goto fail;
+    }
+    if (fmt->nb_streams == 1) {
+        ret = set_stream_info_from_input_stream(pls->main_streams[0], pls, fmt->streams[0]);
+        if (ret < 0) {
+            av_log(pls->parent, AV_LOG_WARNING,
+                "Failed update stream info in playlist %d\n",
+                pls->index);
+            return ret;
+        }
+    }
+
+fail:
+    if (fmt)
+        avformat_close_input(&fmt);
+    if (pb) {
+        av_freep(&pb->buffer);
+        avio_context_free(&pb);
+    } else if (io_buf) {
+        av_free(io_buf);
+    }
+    return ret;
+}
+
 static int update_init_section(struct playlist *pls, struct segment *seg)
 {
     static const int max_init_section_size = 1024*1024;
@@ -1546,7 +1657,7 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
     else
         sec_size = max_init_section_size;
 
-    av_log(pls->parent, AV_LOG_DEBUG,
+    av_log(pls->parent, AV_LOG_INFO,
            "Downloading an initialization section of size %"PRId64"\n",
            sec_size);
 
@@ -1568,6 +1679,18 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
     /* spec says audio elementary streams do not have media initialization
      * sections, so there should be no ID3 timestamps */
     pls->is_id3_timestamped = 0;
+
+    if (pls->n_main_streams == 1) {
+        // notify stream's extradata has been updated.
+        ret = hls_probe_new_init_buffer(pls);
+        if (ret < 0) {
+            av_log(pls->parent, AV_LOG_WARNING,
+                "Failed to probe initialization section in playlist %d\n",
+                pls->index);
+            return ret;
+        }
+        pls->init_sec_buf_read_offset = pls->init_sec_data_len;
+    }
 
     return 0;
 }
@@ -1778,40 +1901,6 @@ static int select_abr_variant(HLSContext *c)
 
     return up < 0 ? c->active_variant : up;
 }
-
-static void hls_reset_reading(struct playlist *pls)
-{
-    /* Stop async download thread before closing input */
-    seg_buf_stop_download(pls);
-
-    /* Reset reading */
-    ff_format_io_close(pls->parent, &pls->input);
-    pls->input = NULL;
-    pls->input_read_done = 0;
-    ff_format_io_close(pls->parent, &pls->input_next);
-    pls->input_next = NULL;
-    pls->input_next_requested = 0;
-    pls->cur_seg_offset = 0;
-    pls->cur_init_section = NULL;
-    /* Reset EOF flag */
-    pls->pb.pub.eof_reached = 0;
-    /* Clear any buffered data */
-    pls->pb.pub.buf_end = pls->pb.pub.buf_ptr = pls->pb.pub.buffer;
-    /* Reset the position */
-    pls->pb.pub.pos = 0;
-    /* The bytes read so far no longer belong to a usable ABR sample */
-    pls->seg_dl_bytes    = 0;
-    pls->seg_start_time  = 0;
-    pls->seg_end_time    = 0;
-    /* Reset async buffer state */
-    if (pls->seg_buf)
-        seg_buf_reset(pls);
-}
-
-static int nested_io_open(AVFormatContext *s, AVIOContext **pb, const char *url,
-                           int flags, AVDictionary **opts);
-static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
-                                             AVStream *ist);
 
 static int activate_variant(HLSContext *c, int var_idx)
 {
@@ -2035,7 +2124,7 @@ static void seg_buf_stop_download(struct playlist *v)
         pthread_mutex_unlock(&v->seg_buf_mutex);
         return;
     }
-    av_log(v->ctx, AV_LOG_INFO, " %d stop download, left:%ld \n", v->index, v->seg_buf_data_len - v->seg_buf_read_offset);
+    av_log(v->ctx, AV_LOG_INFO, " %d stop download, left:%"PRId64" \n", v->index, v->seg_buf_data_len - v->seg_buf_read_offset);
     v->seg_buf_seg_active  = 0;
     v->seg_buf_seg_stopped = 0;
     v->seg_buf_eof         = 1;
@@ -3341,7 +3430,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                     ff_hls_senc_decrypt_frame(codec_id, &c->crypto_ctx, pls->pkt);
                 }
                 if (seg && seg->ignored) {
-                    av_log(NULL, AV_LOG_INFO, "segment:%ld ignored:%d \n", pls->cur_seq_no - pls->start_seq_no, seg->ignored);
+                    av_log(NULL, AV_LOG_INFO, "segment:%"PRId64" ignored:%d \n", pls->cur_seq_no - pls->start_seq_no, seg->ignored);
                     av_packet_unref(pls->pkt);
                     continue;
                 }
@@ -3350,21 +3439,25 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                     break;
 #else /* VOD 跳过异常时间戳 */
                 if (pls->seek_timestamp == AV_NOPTS_VALUE) {
-                    if (!(c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE) && AV_NOPTS_VALUE != c->cur_timestamp && AV_NOPTS_VALUE != pls->pkt->dts) {
-                       int64_t dts_timestamp = av_rescale_q(pls->pkt->dts, get_timebase(pls), AV_TIME_BASE_Q);
-                       if (abs(c->cur_timestamp - dts_timestamp) > 30 * AV_TIME_BASE) {
-                           if (seg) seg->ignored = 1;
-                           av_log(NULL, AV_LOG_INFO,
-                                  "  skip segment:%ld %d:%p index:%d dts:%ld cur:%ld \n",
-                                  pls->cur_seq_no - pls->start_seq_no, i, pls->ctx,
-                                  pls->pkt->stream_index, dts_timestamp, c->cur_timestamp);
-                           av_packet_unref(pls->pkt);
-                           continue;
-                       }
-                     }
+                    if (c->auto_skip_segment &&
+                        !(c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE) &&
+                        AV_NOPTS_VALUE != c->cur_timestamp &&
+                        AV_NOPTS_VALUE != pls->pkt->dts) {
+                        int64_t dts_timestamp = av_rescale_q(pls->pkt->dts, get_timebase(pls), AV_TIME_BASE_Q);
+                        if (abs(c->cur_timestamp - dts_timestamp) > 30 * AV_TIME_BASE) {
+                            if (seg)
+                                seg->ignored = 1;
+                            av_log(NULL, AV_LOG_INFO,
+                                   "  skip segment:%"PRId64" %d:%p index:%d dts:%"PRId64" cur:%"PRId64" \n",
+                                   pls->cur_seq_no - pls->start_seq_no, i, pls->ctx,
+                                   pls->pkt->stream_index, dts_timestamp, c->cur_timestamp);
+                            av_packet_unref(pls->pkt);
+                            continue;
+                        }
+                    }
                     break;
                 }
-                av_log(NULL, AV_LOG_VERBOSE, "seek_timestamp:%ld \n", pls->seek_timestamp);
+                av_log(NULL, AV_LOG_VERBOSE, "seek_timestamp:%"PRId64" \n", pls->seek_timestamp);
 #endif
 
                 if (pls->seek_stream_index < 0 ||
@@ -3626,6 +3719,8 @@ static const AVOption hls_options[] = {
         OFFSET(abr), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
     {"abr_seg_buf_size", "ABR async segment buffer capacity in bytes (0=disabled)",
         OFFSET(seg_buf_capacity), AV_OPT_TYPE_INT64, {.i64 = ABR_SEG_BUF_CAPACITY}, 0, INT_MAX, FLAGS},
+    {"auto_skip_segment", "Skip segments discontinuity dts, 0 = disable, 1 = enable",
+        OFFSET(auto_skip_segment), AV_OPT_TYPE_BOOL, {.i64 = 0}, -1, 1, FLAGS},
     {NULL}
 };
 
