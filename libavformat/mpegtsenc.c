@@ -119,6 +119,7 @@ typedef struct MpegTSWrite {
     int64_t sdt_period_us;
     int64_t nit_period_us;
     int64_t offset_timestamp;
+    int64_t v_offset_timestamp;
     int64_t last_pat_ts;
     int64_t last_sdt_ts;
     int64_t last_nit_ts;
@@ -1888,6 +1889,11 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
             pts += ts->offset_timestamp;
         if (dts != AV_NOPTS_VALUE)
             dts += ts->offset_timestamp;
+    } else if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && ts->v_offset_timestamp != 0) {
+        if (pts != AV_NOPTS_VALUE)
+            pts += ts->v_offset_timestamp;
+        if (dts != AV_NOPTS_VALUE)
+            dts += ts->v_offset_timestamp;
     }
 
     if (!ts_st->first_timestamp_checked && (pts == AV_NOPTS_VALUE || dts == AV_NOPTS_VALUE)) {
@@ -2319,6 +2325,8 @@ static const AVOption options[] = {
       OFFSET(nit_period_us), AV_OPT_TYPE_DURATION, { .i64 = NIT_RETRANS_TIME * 1000LL }, 0, INT64_MAX, ENC },
     { "offset_timestamp", "Offset the output dts/pts",
       OFFSET(offset_timestamp), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, ENC },
+    { "v_offset_timestamp", "Offset the video output dts/pts",
+      OFFSET(v_offset_timestamp), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, ENC },
     { NULL },
 };
 

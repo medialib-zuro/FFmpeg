@@ -2428,7 +2428,7 @@ static int avformat_find_stream_info_internal(AVFormatContext *ic, AVDictionary 
     int orig_nb_streams = ic->nb_streams;
     int flush_codecs;
     int64_t max_analyze_duration = ic->max_analyze_duration;
-    int64_t max_stream_analyze_duration;
+    int64_t max_stream_analyze_duration = 0;
     int64_t max_subtitle_analyze_duration;
     int64_t probesize = ic->probesize;
     int eof_reached = 0;
@@ -2438,11 +2438,10 @@ static int avformat_find_stream_info_internal(AVFormatContext *ic, AVDictionary 
 
     av_opt_set_int(ic, "skip_clear", 1, AV_OPT_SEARCH_CHILDREN);
 
-    max_stream_analyze_duration = max_analyze_duration;
-    max_subtitle_analyze_duration = max_analyze_duration;
-    if (!max_analyze_duration) {
-        max_stream_analyze_duration =
-        max_analyze_duration        = 5*AV_TIME_BASE;
+    // max_stream_analyze_duration = max_analyze_duration;
+    // max_subtitle_analyze_duration = max_analyze_duration;
+    if (!max_stream_analyze_duration) {
+        max_stream_analyze_duration = 5*AV_TIME_BASE;
         max_subtitle_analyze_duration = 30*AV_TIME_BASE;
         if (!strcmp(ic->iformat->name, "flv"))
             max_stream_analyze_duration = 90*AV_TIME_BASE;
@@ -2567,18 +2566,24 @@ static int avformat_find_stream_info_internal(AVFormatContext *ic, AVDictionary 
             }
             // Look at the first 3 frames if there is evidence of frame delay
             // but the decoder delay is not set.
-            if (sti->info->frame_delay_evidence && count < 2 && sti->avctx->has_b_frames == 0)
+            if (sti->info->frame_delay_evidence && count < 2 && sti->avctx->has_b_frames == 0) {
+                av_log(ic, AV_LOG_INFO, "stream %d frame delay.\n", i);
                 break;
+            }
             if (!sti->avctx->extradata &&
                 (!sti->extract_extradata.inited || sti->extract_extradata.bsf) &&
-                extract_extradata_check(st))
+                extract_extradata_check(st)) {
+                av_log(ic, AV_LOG_INFO, "stream %d extradata missing.\n", i);
                 break;
+            }
             if (sti->first_dts == AV_NOPTS_VALUE &&
                 !(ic->iformat->flags & AVFMT_NOTIMESTAMPS) &&
                 sti->codec_info_nb_frames < ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) ? 1 : ic->max_ts_probe) &&
                 (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
-                 st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO))
+                 st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)) {
+                av_log(ic, AV_LOG_INFO, "stream %d first dts not set.\n", i);
                 break;
+            }
         }
         analyzed_all_streams = 0;
         if (!missing_streams || !*missing_streams)

@@ -79,7 +79,6 @@ enum KeyType {
 };
 
 struct segment {
-    int ignored;
     int64_t duration;
     int64_t url_offset;
     int64_t size;
@@ -290,7 +289,8 @@ typedef struct HLSContext {
     int64_t abr_banned_bw;     /* bandwidth of the level we had to leave */
     int abr_comfortable;       /* consecutive segments that were pacing-limited */
     int64_t seg_buf_capacity;  /* async segment buffer capacity for ABR, bytes */
-    int auto_skip_segment;
+    int auto_skip_packet; /* auto skip discontinuity packets */
+    int is_packet_discontinuity;
 } HLSContext;
 
 static int nested_io_open(AVFormatContext *s, AVIOContext **pb, const char *url,
@@ -2942,6 +2942,7 @@ static int hls_read_header(AVFormatContext *s)
     c->first_timestamp = AV_NOPTS_VALUE;
     c->cur_timestamp = AV_NOPTS_VALUE;
     c->master_playlist_parsed = 0;
+    c->is_packet_discontinuity = 0;
 
     /* ABR initialization */
     c->active_variant = -1;
@@ -3429,28 +3430,30 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                     memcpy(c->crypto_ctx.key, pls->key, sizeof(pls->key));
                     ff_hls_senc_decrypt_frame(codec_id, &c->crypto_ctx, pls->pkt);
                 }
-                if (seg && seg->ignored) {
-                    av_log(NULL, AV_LOG_INFO, "segment:%"PRId64" ignored:%d \n", pls->cur_seq_no - pls->start_seq_no, seg->ignored);
-                    av_packet_unref(pls->pkt);
-                    continue;
-                }
 #if 0
                 if (pls->seek_timestamp == AV_NOPTS_VALUE)
                     break;
 #else /* VOD 跳过异常时间戳 */
                 if (pls->seek_timestamp == AV_NOPTS_VALUE) {
-                    if (c->auto_skip_segment &&
-                        !(c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE) &&
-                        AV_NOPTS_VALUE != c->cur_timestamp &&
-                        AV_NOPTS_VALUE != pls->pkt->dts) {
-                        int64_t dts_timestamp = av_rescale_q(pls->pkt->dts, get_timebase(pls), AV_TIME_BASE_Q);
-                        if (abs(c->cur_timestamp - dts_timestamp) > 30 * AV_TIME_BASE) {
-                            if (seg)
-                                seg->ignored = 1;
+                    if (c->auto_skip_packet) {
+                        if (!(c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE) &&
+                            AV_NOPTS_VALUE != c->cur_timestamp &&
+                            AV_NOPTS_VALUE != pls->pkt->dts) {
+                            int64_t dts_timestamp = av_rescale_q(pls->pkt->dts, get_timebase(pls), AV_TIME_BASE_Q);
+                            if (abs(c->cur_timestamp - dts_timestamp) > 30 * AV_TIME_BASE) {
+                                c->is_packet_discontinuity = 1;
+                                av_log(NULL, AV_LOG_INFO,
+                                       " stream:%d:%d skip packet dts:%.2f cur:%.2f \n",
+                                       i, pls->pkt->stream_index, dts_timestamp * 1.0 / AV_TIME_BASE, c->cur_timestamp * 1.0 / AV_TIME_BASE);
+                                av_packet_unref(pls->pkt);
+                                continue;
+                            } else {
+                                c->is_packet_discontinuity = 0;
+                            }
+                        } else if (c->is_packet_discontinuity && AV_NOPTS_VALUE == pls->pkt->dts) {
                             av_log(NULL, AV_LOG_INFO,
-                                   "  skip segment:%"PRId64" %d:%p index:%d dts:%"PRId64" cur:%"PRId64" \n",
-                                   pls->cur_seq_no - pls->start_seq_no, i, pls->ctx,
-                                   pls->pkt->stream_index, dts_timestamp, c->cur_timestamp);
+                                    " stream:%d:%d skip packet dts:null cur:%.2f \n",
+                                    i, pls->pkt->stream_index, c->cur_timestamp * 1.0 / AV_TIME_BASE);
                             av_packet_unref(pls->pkt);
                             continue;
                         }
@@ -3719,8 +3722,8 @@ static const AVOption hls_options[] = {
         OFFSET(abr), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
     {"abr_seg_buf_size", "ABR async segment buffer capacity in bytes (0=disabled)",
         OFFSET(seg_buf_capacity), AV_OPT_TYPE_INT64, {.i64 = ABR_SEG_BUF_CAPACITY}, 0, INT_MAX, FLAGS},
-    {"auto_skip_segment", "Skip segments discontinuity dts, 0 = disable, 1 = enable",
-        OFFSET(auto_skip_segment), AV_OPT_TYPE_BOOL, {.i64 = 0}, -1, 1, FLAGS},
+    {"auto_skip_packet", "Skip packet with discontinuity dts, 0 = disable, 1 = enable",
+        OFFSET(auto_skip_packet), AV_OPT_TYPE_BOOL, {.i64 = 0}, -1, 1, FLAGS},
     {NULL}
 };
 

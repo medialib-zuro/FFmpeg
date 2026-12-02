@@ -4,6 +4,7 @@ DESC = FFmpeg audio/video filtering library
 HEADERS = avfilter.h                                                    \
           buffersink.h                                                  \
           buffersrc.h                                                   \
+          scene_sad.h                                                   \
           version.h                                                     \
           version_major.h                                               \
 
